@@ -9,12 +9,15 @@ G04 Gerber Fmt 4.6, Leading zero omitted, Abs format (unit mm)*
 %LPD*%
 G01*
 
-G04 try these commands for image transforms *
+G04 try these commands for image transforms, copy contents between G04 and asterisk to try them *
+-- BEGIN BLOCK OF INVALID GERBER --
 G04 %MIB1*% *
 G04 %IR180*% *
 G04 %SFA1.5B3*% *
 G04 %OFA60B60*% *
 G04 %ASAYBX*% *
+-- END BLOCK OF INVALID GERBER --
+G04 the above block will generate parser errors, but should not prevent the rest of the file from being parsed correctly. *
 
 %AMRoundRect*
 0 Rectangle with rounded corners*
@@ -623,9 +626,9 @@ G04 --- ASCII 32 (Space) ---*
 
 G04 --- ASCII 33 (!) ---*
 %AMVECTORFONT_33*
-0 Stem
+0 Stem*
 20,1,$1,0x$2,-2x$2,0x$2,8x$2,$3*
-0 Dot
+0 Dot*
 20,1,$1,0x$2,-6x$2,0x$2,-5x$2,$3*
 %
 G04 --- ASCII 34 (") ---*
@@ -635,34 +638,34 @@ G04 --- ASCII 34 (") ---*
 %
 G04 --- ASCII 35 (#) ---*
 %AMVECTORFONT_35*
-0 Vertical bars
+0 Vertical bars*
 20,1,$1,-2x$2,-8x$2,-2x$2,8x$2,$3*
 20,1,$1,2x$2,-8x$2,2x$2,8x$2,$3*
-0 Horizontal bars
+0 Horizontal bars*
 20,1,$1,-4x$2,-2x$2,4x$2,-2x$2,$3*
 20,1,$1,-4x$2,4x$2,4x$2,4x$2,$3*
 %
 G04 --- ASCII 36 ($) ---*
 %AMVECTORFONT_36*
-0 Vertical bar
+0 Vertical bar*
 20,1,$1,0x$2,-8x$2,0x$2,8x$2,$3*
-0 S-curve
+0 S-curve*
 20,1,$1,-3x$2,4x$2,3x$2,4x$2,$3*
 20,1,$1,3x$2,4x$2,3x$2,1x$2,$3*
 20,1,$1,3x$2,1x$2,-3x$2,-1x$2,$3*
 20,1,$1,-3x$2,-1x$2,-3x$2,-4x$2,$3*
 20,1,$1,-3x$2,-4x$2,3x$2,-4x$2,$3*
 %
-G04 --- ASCII 37 (%) ---*
+G04 --- ASCII 37 (\u0025) ---*
 %AMVECTORFONT_37*
-0 Diagonal
+0 Diagonal*
 20,1,$1,-4x$2,8x$2,4x$2,-8x$2,$3*
-0 Top-left circle
+0 Top-left circle*
 20,1,$1,-2x$2,6x$2,-2x$2,4x$2,$3*
 20,1,$1,-2x$2,4x$2,0x$2,4x$2,$3*
 20,1,$1,0x$2,4x$2,0x$2,6x$2,$3*
 20,1,$1,0x$2,6x$2,-2x$2,6x$2,$3*
-0 Bottom-right circle
+0 Bottom-right circle*
 20,1,$1,2x$2,-4x$2,2x$2,-6x$2,$3*
 20,1,$1,2x$2,-6x$2,4x$2,-6x$2,$3*
 20,1,$1,4x$2,-6x$2,4x$2,-4x$2,$3*
@@ -693,7 +696,7 @@ G04 --- ASCII 41 ()) ---*
 20,1,$1,-2x$2,-8x$2,2x$2,0x$2,$3*
 20,1,$1,2x$2,0x$2,-2x$2,8x$2,$3*
 %
-G04 --- ASCII 42 (*) ---*
+G04 --- ASCII 42 (\u002A) ---*
 %AMVECTORFONT_42*
 20,1,$1,0x$2,-4x$2,0x$2,4x$2,$3*
 20,1,$1,-4x$2,0x$2,4x$2,0x$2,$3*
@@ -1012,7 +1015,7 @@ G04 --- ASCII 91 ([) ---*
 20,1,$1,-2x$2,8x$2,0x$2,8x$2,$3*
 20,1,$1,-2x$2,-8x$2,0x$2,-8x$2,$3*
 %
-G04 --- ASCII 92 (\) ---*
+G04 --- ASCII 92 (\u005C) ---*
 %AMVECTORFONT_92*
 20,1,$1,-4x$2,-8x$2,4x$2,8x$2,$3*
 %
@@ -1328,7 +1331,7 @@ G04 ============================================================================
 G04 ============================================================================================*
 G04 --- Drawing Commands ---*
 G04 Write "Hello World! 123" centered at (0,0)*
-G04 Character spacing is 10 units * scale = 10 * 0.1 = 1.0 mm*
+G04 Character spacing is 10 units \u002A scale = 10 \u002A 0.1 = 1.0 mm*
 G04 ============================================================================================*
 
 G04 --- H (D172) ---*

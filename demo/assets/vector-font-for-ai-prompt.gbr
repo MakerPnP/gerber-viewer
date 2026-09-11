@@ -9,18 +9,18 @@ G04 Gerber Fmt 4.6, Leading zero omitted, Abs format (unit mm)*
 %LPD*%
 G01*
 
-G04 Vector font on a 20 * 20 grid with center at (0,0), macro name format: "VECTORFONT_<ASCII-DECIMAL-CODE>"*
+G04 Vector font on a 20 \u002A 20 grid with center at (0,0), macro name format: "VECTORFONT_<ASCII-DECIMAL-CODE>"*
 %AMVECTORFONT_77*
-0 $1 = width
-0 $2 = scale
-0 $3 = rotation
-0 bottom left, go up to top left
+0 $1 = width*
+0 $2 = scale*
+0 $3 = rotation*
+0 bottom left, go up to top left*
 20,1,$1,-10x$2,-10x$2,-10x$2,10x$2,$3*
-0 top left, go down to center
+0 top left, go down to center*
 20,1,$1,-10x$2,10x$2,0x$2,0x$2,$3*
-0 center, go up to top right
+0 center, go up to top right*
 20,1,$1,0x$2,0x$2,10x$2,10x$2,$3*
-0 top right, go down to bottom right
+0 top right, go down to bottom right*
 20,1,$1,10x$2,-10x$2,10x$2,10x$2,$3*
 %
 

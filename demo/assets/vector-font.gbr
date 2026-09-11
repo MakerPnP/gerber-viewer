@@ -34,9 +34,9 @@ G04 --- ASCII 32 (Space) ---*
 
 G04 --- ASCII 33 (!) ---*
 %AMVECTORFONT_33*
-0 Stem
+0 Stem*
 20,1,$1,0x$2,-2x$2,0x$2,8x$2,$3*
-0 Dot
+0 Dot*
 20,1,$1,0x$2,-6x$2,0x$2,-5x$2,$3*
 %
 G04 --- ASCII 34 (") ---*
@@ -46,34 +46,34 @@ G04 --- ASCII 34 (") ---*
 %
 G04 --- ASCII 35 (#) ---*
 %AMVECTORFONT_35*
-0 Vertical bars
+0 Vertical bars*
 20,1,$1,-2x$2,-8x$2,-2x$2,8x$2,$3*
 20,1,$1,2x$2,-8x$2,2x$2,8x$2,$3*
-0 Horizontal bars
+0 Horizontal bars*
 20,1,$1,-4x$2,-2x$2,4x$2,-2x$2,$3*
 20,1,$1,-4x$2,4x$2,4x$2,4x$2,$3*
 %
 G04 --- ASCII 36 ($) ---*
 %AMVECTORFONT_36*
-0 Vertical bar
+0 Vertical bar*
 20,1,$1,0x$2,-8x$2,0x$2,8x$2,$3*
-0 S-curve
+0 S-curve*
 20,1,$1,-3x$2,4x$2,3x$2,4x$2,$3*
 20,1,$1,3x$2,4x$2,3x$2,1x$2,$3*
 20,1,$1,3x$2,1x$2,-3x$2,-1x$2,$3*
 20,1,$1,-3x$2,-1x$2,-3x$2,-4x$2,$3*
 20,1,$1,-3x$2,-4x$2,3x$2,-4x$2,$3*
 %
-G04 --- ASCII 37 (%) ---*
+G04 --- ASCII 37 (\u0025) ---*
 %AMVECTORFONT_37*
-0 Diagonal
+0 Diagonal*
 20,1,$1,-4x$2,8x$2,4x$2,-8x$2,$3*
-0 Top-left circle
+0 Top-left circle*
 20,1,$1,-2x$2,6x$2,-2x$2,4x$2,$3*
 20,1,$1,-2x$2,4x$2,0x$2,4x$2,$3*
 20,1,$1,0x$2,4x$2,0x$2,6x$2,$3*
 20,1,$1,0x$2,6x$2,-2x$2,6x$2,$3*
-0 Bottom-right circle
+0 Bottom-right circle*
 20,1,$1,2x$2,-4x$2,2x$2,-6x$2,$3*
 20,1,$1,2x$2,-6x$2,4x$2,-6x$2,$3*
 20,1,$1,4x$2,-6x$2,4x$2,-4x$2,$3*
@@ -104,7 +104,7 @@ G04 --- ASCII 41 ()) ---*
 20,1,$1,-2x$2,-8x$2,2x$2,0x$2,$3*
 20,1,$1,2x$2,0x$2,-2x$2,8x$2,$3*
 %
-G04 --- ASCII 42 (*) ---*
+G04 --- ASCII 42 (\u002A) ---*
 %AMVECTORFONT_42*
 20,1,$1,0x$2,-4x$2,0x$2,4x$2,$3*
 20,1,$1,-4x$2,0x$2,4x$2,0x$2,$3*
@@ -423,7 +423,7 @@ G04 --- ASCII 91 ([) ---*
 20,1,$1,-2x$2,8x$2,0x$2,8x$2,$3*
 20,1,$1,-2x$2,-8x$2,0x$2,-8x$2,$3*
 %
-G04 --- ASCII 92 (\) ---*
+G04 --- ASCII 92 (\u005C) ---*
 %AMVECTORFONT_92*
 20,1,$1,-4x$2,-8x$2,4x$2,8x$2,$3*
 %
@@ -735,22 +735,22 @@ G04 ============================================================================
 %ADD226VECTORFONT_126,0.2X0.45X0*%
 
 %AMCHARACTERBOX1*
-0 $1 line-width
-0 $2 scale
-0 $3 rotation
-0 $4 width
-0 $5 height
-0 $6 baseline
-0 $7 natural height
-0 $8 half width
-0 $9 half height
+0 $1 line-width*
+0 $2 scale*
+0 $3 rotation*
+0 $4 width*
+0 $5 height*
+0 $6 baseline*
+0 $7 natural height*
+0 $8 half width*
+0 $9 half height*
 $8=$4/2
 $9=$5/2
-0 natural height
+0 natural height*
 20,1,$1,(0-$8)x$2,(0-$9+$6+$7)x$2,$8x$2,(0-$9+$6+$7)x$2,$3*
-0 baseline
+0 baseline*
 20,1,$1,(0-$8)x$2,(0-$9+$6)x$2,$8x$2,(0-$9+$6)x$2,$3*
-0 bounding box
+0 bounding box*
 20,1,$1,(0-$8)x$2,0-$9x$2,$8x$2,(0-$9)x$2,$3*
 20,1,$1,$8x$2,(0-$9)x$2,$8x$2,$9x$2,$3*
 20,1,$1,$8x$2,$9x$2,(0-$8)x$2,$9x$2,$3*
