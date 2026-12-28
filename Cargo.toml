@@ -38,6 +38,8 @@ gerber_parser = { version = "0.5.0", optional = true }
 rand = "0.10.0"
 lyon = "1.0"
 nalgebra = { version = "0.35.0" , default-features = false }
+# Polygon boolean operations
+i_overlay = "9.5.0"
 
 # Errors
 thiserror = "2.0.12"

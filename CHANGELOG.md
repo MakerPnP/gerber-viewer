@@ -11,6 +11,16 @@ Possible log types:
 - `[fixed]` for any bug fixes.
 - `[security]` to invite users to upgrade in case of vulnerabilities.
 
+### Unreleased
+
+- [added] Added `GerberImage`, the final image of a layer, with polarity (LP) and macro exposure taken into account. See
+  `GerberLayer::image`. The egui renderer does not use it yet.
+- [added] Added `GerberLayer::with_image_options`, to specify the tolerance used when curves are converted to lines.
+- [added] Support for object mirroring, rotation and scaling (LM, LR, LS).
+- [changed] `GerberLayer::bounding_box` excludes areas that have been cleared.
+- [fixed] Arcs in regions are no longer replaced with a straight line.
+- [fixed] Step-repeat blocks and block apertures now use the graphics state from when they were defined.
+
 ### v0.9.0 (2026-12-28)
 
 - [changed] Support egui 0.37.0

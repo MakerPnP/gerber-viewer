@@ -1,23 +1,16 @@
-use std::collections::{HashMap, HashSet};
-use std::ops::{Add, Range};
+use std::ops::Add;
 use std::sync::Arc;
 
-use gerber_types::{
-    Aperture, ApertureDefinition, ApertureMacro, Command, Coordinates, DCode, ExtendedCode, FunctionCode, GCode,
-    ImageRotation, MacroContent, MacroDecimal, Operation, VariableDefinition,
-};
-use gerber_types::{ApertureBlock, Circle, InterpolationMode, QuadrantMode, StepAndRepeat};
-use log::{debug, error, info, trace, warn};
+use gerber_types::{Command, ExtendedCode, ImageRotation};
+use log::{info, trace};
 use nalgebra::{Point2, Vector2};
 
-use super::expressions::{
-    ExpressionEvaluationError, MacroContext, evaluate_expression, macro_boolean_to_bool, macro_decimal_pair_to_f64,
-    macro_decimal_to_f64, macro_integer_to_u32,
-};
 use super::spacial::deduplicate::DedupEpsilon;
 use super::{GerberImageTransform, ToVector, geometry};
-use crate::geometry::BoundingBox;
-use crate::geometry::PolygonMesh;
+use crate::geometry::{BoundingBox, PolygonMesh, flatten_contour};
+use crate::image::{GerberImage, ImageOptions};
+use crate::interpreter::{build_objects, find_unit};
+use crate::objects::{GraphicalObject, ObjectShape, ObjectTransform};
 use crate::types::{Exposure, Winding};
 
 /// FUTURE if the rendering is always real-time, then caching the points at the time the primitives are created would have
@@ -29,6 +22,7 @@ pub struct GerberLayer {
     #[allow(unused)]
     commands: Vec<Command>,
     gerber_primitives: Vec<GerberPrimitive>,
+    image: GerberImage,
     bounding_box: BoundingBox,
 
     image_transform: GerberImageTransform,
@@ -75,13 +69,27 @@ impl GerberLayer {
 
 impl GerberLayer {
     pub fn new(commands: Vec<Command>) -> Self {
-        let gerber_primitives = GerberLayer::build_primitives(&commands);
-        let bounding_box = GerberLayer::calculate_bounding_box(&gerber_primitives);
+        Self::with_image_options(commands, &ImageOptions::default())
+    }
+
+    #[profiling::function]
+    pub fn with_image_options(commands: Vec<Command>, image_options: &ImageOptions) -> Self {
+        let unit = find_unit(&commands);
+        let objects = build_objects(&commands);
+        let gerber_primitives = GerberLayer::build_primitives(&objects, image_options.curve_tolerance_in(unit));
+        let image = GerberImage::from_objects(&objects, unit, image_options);
+
+        let bounding_box = match image.is_blank() {
+            // Some files only use zero-width apertures, e.g. for outlines, which still need to be located.
+            true => GerberLayer::calculate_bounding_box(&gerber_primitives),
+            false => image.bounding_box().clone(),
+        };
         let image_transform = GerberLayer::build_image_transform(&commands);
 
         Self {
             commands,
             gerber_primitives,
+            image,
             bounding_box,
             image_transform,
         }
@@ -92,8 +100,14 @@ impl GerberLayer {
         self.bounding_box.is_empty()
     }
 
+    /// Bounds of the final [`image`](Self::image), things that have been cleared are not included.
     pub fn bounding_box(&self) -> &BoundingBox {
         &self.bounding_box
+    }
+
+    /// The final image, with polarity taken into account.
+    pub fn image(&self) -> &GerberImage {
+        &self.image
     }
 
     /// Return the bounding box if the gerber file resulted in primitives which need drawing.
@@ -226,38 +240,24 @@ impl WithBoundingBox for PolygonGerberPrimitive {
     }
 }
 
-impl GerberLayer {
-    fn update_position(current_pos: &mut Point2<f64>, coords: &Option<Coordinates>, offset: Vector2<f64>) {
-        let Some(coords) = coords else { return };
-
-        let (x, y) = (
-            coords
-                .x
-                .map(|value| value.into())
-                .map(|value: f64| value + offset.x)
-                .unwrap_or(current_pos.x),
-            coords
-                .y
-                .map(|value| value.into())
-                .map(|value: f64| value + offset.y)
-                .unwrap_or(current_pos.y),
-        );
-
-        *current_pos = Point2::new(x, y);
+impl WithBoundingBox for GerberPrimitive {
+    fn bounding_box(&self) -> BoundingBox {
+        match self {
+            GerberPrimitive::Circle(primitive) => primitive.bounding_box(),
+            GerberPrimitive::Arc(primitive) => primitive.bounding_box(),
+            GerberPrimitive::Rectangle(primitive) => primitive.bounding_box(),
+            GerberPrimitive::Line(primitive) => primitive.bounding_box(),
+            GerberPrimitive::Polygon(primitive) => primitive.bounding_box(),
+        }
     }
+}
 
-    fn calculate_bounding_box(primitives: &Vec<GerberPrimitive>) -> BoundingBox {
+impl GerberLayer {
+    fn calculate_bounding_box(primitives: &[GerberPrimitive]) -> BoundingBox {
         let mut bbox = BoundingBox::default();
 
         for primitive in primitives {
-            let primitive_bbox = match primitive {
-                GerberPrimitive::Circle(primitive) => primitive.bounding_box(),
-                GerberPrimitive::Arc(primitive) => primitive.bounding_box(),
-                GerberPrimitive::Rectangle(primitive) => primitive.bounding_box(),
-                GerberPrimitive::Line(primitive) => primitive.bounding_box(),
-                GerberPrimitive::Polygon(primitive) => primitive.bounding_box(),
-            };
-            bbox.expand(&primitive_bbox);
+            bbox.expand(&primitive.bounding_box());
         }
 
         trace!("layer bbox: {:?}", bbox);
@@ -265,1167 +265,76 @@ impl GerberLayer {
         bbox
     }
 
-    fn build_primitives(commands: &[Command]) -> Vec<GerberPrimitive> {
-        #[derive(Debug)]
-        struct StepRepeatState {
-            initial_position: Point2<f64>,
-            start_index: usize,
+    /// The primitives are a simplified version of the objects, in particular they do not take the polarity into account.
+    ///
+    /// * `curve_tolerance` in gerber units.
+    fn build_primitives(objects: &[GraphicalObject], curve_tolerance: f64) -> Vec<GerberPrimitive> {
+        let mut primitives = Vec::new();
 
-            repeat_x: u32,
-            repeat_y: u32,
-            distance_x: f64,
-            distance_y: f64,
-
-            x_index: u32,
-            y_index: u32,
-        }
-
-        let mut macro_definitions: HashMap<String, &ApertureMacro> = HashMap::default();
-
-        // First pass: collect aperture macros
-        for cmd in commands.iter() {
-            if let Command::ExtendedCode(ExtendedCode::ApertureMacro(macro_def)) = cmd {
-                macro_definitions.insert(macro_def.name.clone(), macro_def);
-            }
-        }
-
-        // Second pass - collect aperture definitions, build their primitives (using supplied args)
-
-        #[derive(Debug, Clone)]
-        struct BlockAperture {
-            code: i32,
-            range: Range<usize>,
-        }
-
-        #[derive(Debug)]
-        enum LocalApertureKind {
-            Standard(ApertureKind),
-            Block(BlockAperture),
-        }
-
-        let mut apertures: HashMap<i32, LocalApertureKind> = HashMap::default();
-
-        // entries are pushed onto the stack as AB 'open' commands are found
-        // popped off the stack and stored in the aperture definitions when a corresponding AB 'close' command is encountered.
-
-        let mut aperture_block_discovery_stack: Vec<ApertureBlockDiscovery> = Vec::new();
-        #[derive(Debug, Clone)]
-        struct ApertureBlockDiscovery {
-            code: i32,
-            start: usize,
-            // the end is unknown until the corresponding AB 'close' command is encountered
-        }
-
-        for (index, command) in commands.iter().enumerate() {
-            match command {
-                Command::ExtendedCode(ExtendedCode::ApertureBlock(ApertureBlock::Open {
-                    code,
-                })) => {
-                    let discovery = ApertureBlockDiscovery {
-                        code: *code,
-                        start: index,
+        for GraphicalObject {
+            transform,
+            shape,
+            ..
+        } in objects
+        {
+            match shape {
+                ObjectShape::Flash(aperture) => primitives.extend(
+                    aperture
+                        .primitives
+                        .iter()
+                        .map(|primitive| primitive.transformed(transform)),
+                ),
+                ObjectShape::Draw(draw) => {
+                    let draw = draw.transformed(transform);
+                    primitives.push(GerberPrimitive::Line(LineGerberPrimitive {
+                        start: draw.start,
+                        end: draw.end,
+                        width: draw.width,
+                        exposure: Exposure::Add,
+                    }));
+                }
+                ObjectShape::Arc(stroke) => {
+                    let stroke = stroke.transformed(transform);
+                    let arc = ArcGerberPrimitive {
+                        center: stroke.arc.center,
+                        radius: stroke.arc.radius,
+                        width: stroke.width,
+                        start_angle: stroke.arc.start_angle,
+                        sweep_angle: stroke.arc.sweep_angle,
+                        exposure: Exposure::Add,
                     };
-                    trace!("aperture block discovery started. discovery: {:?}", discovery);
 
-                    aperture_block_discovery_stack.push(discovery);
-                }
-                Command::ExtendedCode(ExtendedCode::ApertureBlock(ApertureBlock::Close)) => {
-                    if let Some(discovery) = aperture_block_discovery_stack.last_mut() {
-                        let block = BlockAperture {
-                            code: discovery.code,
-                            // +1 and -1 to exclude the AB 'open/close' commands themselves
-                            range: Range {
-                                start: discovery.start + 1,
-                                end: index - 1,
-                            },
-                        };
-                        trace!("aperture block discovery completed. block: {:?}", block);
-                        apertures.insert(discovery.code, LocalApertureKind::Block(block));
-                        aperture_block_discovery_stack.pop();
-                    } else {
-                        error!("Aperture block close without matching open");
-                    }
-                }
-                Command::ExtendedCode(ExtendedCode::ApertureDefinition(ApertureDefinition {
-                    code,
-                    aperture,
-                })) => match aperture {
-                    Aperture::Macro(macro_name, args) => {
-                        // Handle macro-based apertures
-
-                        if let Some(macro_def) = macro_definitions.get(macro_name) {
-                            //
-                            // build a unique name based on the macro name and args
-                            //
-                            let macro_name_and_args = match args {
-                                None => macro_name,
-                                Some(args) => {
-                                    let args_str = args
-                                        .iter()
-                                        .map(|arg| {
-                                            let meh = match arg {
-                                                MacroDecimal::Value(value) => value.to_string(),
-                                                MacroDecimal::Variable(variable) => format!("${}", variable),
-                                                MacroDecimal::Expression(expression) => expression.clone(),
-                                            };
-
-                                            meh
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join("X");
-
-                                    &format!("{}_{}", macro_name, args_str)
-                                }
-                            };
-                            debug!("macro_name_and_args: {}", macro_name_and_args);
-
-                            let mut macro_context = MacroContext::default();
-
-                            //
-                            // populate the macro_context from the args.
-                            //
-                            if let Some(args) = args {
-                                for (index, arg) in args.iter().enumerate() {
-                                    let arg_number = (index + 1) as u32;
-
-                                    match arg {
-                                        MacroDecimal::Value(value) => {
-                                            macro_context
-                                                .put(arg_number, *value)
-                                                .inspect_err(|error| {
-                                                    error!("Error setting variable {}: {}", arg_number, error);
-                                                })
-                                                .ok();
-                                        }
-                                        MacroDecimal::Variable(variable) => {
-                                            macro_context
-                                                .put(arg_number, macro_context.get(variable))
-                                                .inspect_err(|error| {
-                                                    error!("Error setting variable {}: {}", arg_number, error);
-                                                })
-                                                .ok();
-                                        }
-                                        MacroDecimal::Expression(expression) => {
-                                            evaluate_expression(&expression, &macro_context)
-                                                .map(|value| {
-                                                    macro_context
-                                                        .put(arg_number, value)
-                                                        .inspect_err(|error| {
-                                                            error!("Error setting variable {}: {}", arg_number, error);
-                                                        })
-                                                        .ok();
-                                                })
-                                                .inspect_err(|error| {
-                                                    error!("Error evaluating expression {}: {}", expression, error);
-                                                })
-                                                .ok();
-                                        }
-                                    }
-                                }
-                            }
-
-                            trace!("initial macro_context: {:?}", macro_context);
-
-                            let mut primitive_defs = vec![];
-
-                            for content in &macro_def.content {
-                                trace!("macro_content: {:?}", content);
-
-                                fn process_content(
-                                    content: &MacroContent,
-                                    macro_context: &mut MacroContext,
-                                ) -> Result<Option<GerberPrimitive>, ExpressionEvaluationError>
-                                {
-                                    match content {
-                                        MacroContent::Circle(circle) => {
-                                            let diameter = macro_decimal_to_f64(&circle.diameter, macro_context)?;
-                                            let (center_x, center_y) =
-                                                macro_decimal_pair_to_f64(&circle.center, macro_context)?;
-
-                                            // Get rotation angle and convert to radians
-                                            let rotation_radians = if let Some(angle) = &circle.angle {
-                                                macro_decimal_to_f64(angle, macro_context)? * std::f64::consts::PI
-                                                    / 180.0
-                                            } else {
-                                                0.0
-                                            };
-
-                                            // Apply rotation to center coordinates around macro origin (0,0)
-                                            let (sin_theta, cos_theta) = rotation_radians.sin_cos();
-                                            let rotated_x = center_x * cos_theta - center_y * sin_theta;
-                                            let rotated_y = center_x * sin_theta + center_y * cos_theta;
-
-                                            Ok(Some(GerberPrimitive::Circle(CircleGerberPrimitive {
-                                                center: Point2::new(rotated_x, rotated_y),
-                                                diameter,
-                                                exposure: macro_boolean_to_bool(&circle.exposure, macro_context)?
-                                                    .into(),
-                                            })))
-                                        }
-                                        MacroContent::VectorLine(vector_line) => {
-                                            // Get parameters
-                                            let (start_x, start_y) =
-                                                macro_decimal_pair_to_f64(&vector_line.start, macro_context)?;
-                                            let (end_x, end_y) =
-                                                macro_decimal_pair_to_f64(&vector_line.end, macro_context)?;
-                                            let width = macro_decimal_to_f64(&vector_line.width, macro_context)?;
-                                            let rotation_angle =
-                                                macro_decimal_to_f64(&vector_line.angle, macro_context)?;
-                                            let rotation_radians = rotation_angle.to_radians();
-                                            let (sin_theta, cos_theta) = rotation_radians.sin_cos();
-
-                                            // Rotate start and end points
-                                            let rotated_start_x = start_x * cos_theta - start_y * sin_theta;
-                                            let rotated_start_y = start_x * sin_theta + start_y * cos_theta;
-                                            let rotated_end_x = end_x * cos_theta - end_y * sin_theta;
-                                            let rotated_end_y = end_x * sin_theta + end_y * cos_theta;
-
-                                            // Calculate direction vector
-                                            let dx = rotated_end_x - rotated_start_x;
-                                            let dy = rotated_end_y - rotated_start_y;
-                                            let length = (dx * dx + dy * dy).sqrt();
-
-                                            if length == 0.0 {
-                                                return Ok(None);
-                                            }
-
-                                            // Calculate perpendicular direction
-                                            let ux = dx / length;
-                                            let uy = dy / length;
-                                            let perp_x = -uy;
-                                            let perp_y = ux;
-
-                                            // Calculate width offsets
-                                            let half_width = width / 2.0;
-                                            let hw_perp_x = perp_x * half_width;
-                                            let hw_perp_y = perp_y * half_width;
-
-                                            // Calculate corners in absolute coordinates
-                                            let corners = [
-                                                (rotated_start_x - hw_perp_x, rotated_start_y - hw_perp_y),
-                                                (rotated_start_x + hw_perp_x, rotated_start_y + hw_perp_y),
-                                                (rotated_end_x + hw_perp_x, rotated_end_y + hw_perp_y),
-                                                (rotated_end_x - hw_perp_x, rotated_end_y - hw_perp_y),
-                                            ];
-
-                                            // Calculate center point
-                                            let center_x = (rotated_start_x + rotated_end_x) / 2.0;
-                                            let center_y = (rotated_start_y + rotated_end_y) / 2.0;
-
-                                            // Convert to relative vertices
-                                            let vertices = corners
-                                                .iter()
-                                                .map(|&(x, y)| Point2::new(x - center_x, y - center_y))
-                                                .collect();
-
-                                            Ok(Some(GerberPrimitive::new_polygon(GerberPolygon {
-                                                center: Point2::new(center_x, center_y),
-                                                vertices,
-                                                exposure: macro_boolean_to_bool(&vector_line.exposure, macro_context)?
-                                                    .into(),
-                                            })))
-                                        }
-                                        MacroContent::CenterLine(center_line) => {
-                                            // Get parameters
-                                            let (center_x, center_y) =
-                                                macro_decimal_pair_to_f64(&center_line.center, macro_context)?;
-                                            let (length, width) =
-                                                macro_decimal_pair_to_f64(&center_line.dimensions, macro_context)?;
-                                            let rotation_angle =
-                                                macro_decimal_to_f64(&center_line.angle, macro_context)?;
-                                            let rotation_radians = rotation_angle.to_radians();
-                                            let (sin_theta, cos_theta) = rotation_radians.sin_cos();
-
-                                            // Calculate half dimensions
-                                            let half_length = length / 2.0;
-                                            let half_width = width / 2.0;
-
-                                            // Define unrotated vertices relative to center
-                                            let unrotated_vertices = [
-                                                Point2::new(half_length, half_width),
-                                                Point2::new(-half_length, half_width),
-                                                Point2::new(-half_length, -half_width),
-                                                Point2::new(half_length, -half_width),
-                                            ];
-
-                                            // Rotate each vertex relative to the center
-                                            let vertices = unrotated_vertices
-                                                .iter()
-                                                .map(|pos| {
-                                                    let x = pos.x * cos_theta - pos.y * sin_theta;
-                                                    let y = pos.x * sin_theta + pos.y * cos_theta;
-                                                    Point2::new(x, y)
-                                                })
-                                                .collect();
-
-                                            Ok(Some(GerberPrimitive::new_polygon(GerberPolygon {
-                                                center: Point2::new(center_x, center_y),
-                                                vertices,
-                                                exposure: macro_boolean_to_bool(&center_line.exposure, macro_context)?
-                                                    .into(),
-                                            })))
-                                        }
-                                        MacroContent::Outline(outline) => {
-                                            // Need at least 3 points to form a polygon
-                                            if outline.points.len() < 3 {
-                                                warn!("Outline with less than 3 points. outline: {:?}", outline);
-                                                return Ok(None);
-                                            }
-
-                                            // Get vertices - points are already relative to (0,0)
-                                            let mut vertices: Vec<Point2<f64>> = outline
-                                                .points
-                                                .iter()
-                                                .filter_map(|point| {
-                                                    macro_decimal_pair_to_f64(point, macro_context)
-                                                        .map(|(x, y)| Point2::new(x, y))
-                                                        .inspect_err(|err| {
-                                                            error!("Error building vertex: {}", err);
-                                                        })
-                                                        .ok()
-                                                })
-                                                .collect::<Vec<_>>();
-
-                                            // Get rotation angle and convert to radians
-                                            let rotation_degrees = macro_decimal_to_f64(&outline.angle, macro_context)?;
-                                            let rotation_radians = rotation_degrees * std::f64::consts::PI / 180.0;
-
-                                            // If there's rotation, apply it to all vertices around (0,0)
-                                            if rotation_radians != 0.0 {
-                                                let (sin_theta, cos_theta) = rotation_radians.sin_cos();
-                                                vertices = vertices
-                                                    .into_iter()
-                                                    .map(|position| {
-                                                        let rotated_x = position.x * cos_theta - position.y * sin_theta;
-                                                        let rotated_y = position.x * sin_theta + position.y * cos_theta;
-                                                        Point2::new(rotated_x, rotated_y)
-                                                    })
-                                                    .collect();
-                                            }
-
-                                            Ok(Some(GerberPrimitive::new_polygon(GerberPolygon {
-                                                center: Point2::new(0.0, 0.0), // The flash operation will move this to final position
-                                                vertices,
-                                                exposure: macro_boolean_to_bool(&outline.exposure, macro_context)?
-                                                    .into(),
-                                            })))
-                                        }
-                                        MacroContent::Polygon(polygon) => {
-                                            let center = macro_decimal_pair_to_f64(&polygon.center, macro_context)?;
-
-                                            let vertices_count =
-                                                macro_integer_to_u32(&polygon.vertices, macro_context)? as usize;
-                                            let diameter = macro_decimal_to_f64(&polygon.diameter, macro_context)?;
-                                            let rotation_degrees = macro_decimal_to_f64(&polygon.angle, macro_context)?;
-                                            let rotation_radians = rotation_degrees * std::f64::consts::PI / 180.0;
-
-                                            // First generate vertices around (0,0)
-                                            let radius = diameter / 2.0;
-                                            let mut vertices = Vec::with_capacity(vertices_count);
-                                            for i in 0..vertices_count {
-                                                let angle =
-                                                    (2.0 * std::f64::consts::PI * i as f64) / vertices_count as f64;
-                                                let x = radius * angle.cos();
-                                                let y = radius * angle.sin();
-
-                                                // Apply rotation around macro origin (0,0)
-                                                let (sin_theta, cos_theta) = rotation_radians.sin_cos();
-                                                let rotated_x = x * cos_theta - y * sin_theta;
-                                                let rotated_y = x * sin_theta + y * cos_theta;
-
-                                                vertices.push(Point2::new(rotated_x, rotated_y));
-                                            }
-
-                                            // Rotate center point around macro origin
-                                            let (sin_theta, cos_theta) = rotation_radians.sin_cos();
-                                            let rotated_center_x = center.0 * cos_theta - center.1 * sin_theta;
-                                            let rotated_center_y = center.0 * sin_theta + center.1 * cos_theta;
-
-                                            Ok(Some(GerberPrimitive::new_polygon(GerberPolygon {
-                                                center: Point2::new(rotated_center_x, rotated_center_y),
-                                                vertices,
-                                                exposure: macro_boolean_to_bool(&polygon.exposure, macro_context)?
-                                                    .into(),
-                                            })))
-                                        }
-                                        MacroContent::Moire(_) => {
-                                            error!("Moire not supported");
-                                            Ok(None)
-                                        }
-                                        MacroContent::Thermal(_) => {
-                                            error!("Moire not supported");
-                                            Ok(None)
-                                        }
-                                        MacroContent::VariableDefinition(VariableDefinition {
-                                            number,
-                                            expression,
-                                        }) => {
-                                            let result = evaluate_expression(&expression, macro_context);
-                                            match result {
-                                                Ok(value) => {
-                                                    macro_context
-                                                        .put(*number, value)
-                                                        .inspect_err(|error| {
-                                                            error!("Error setting variable {}: {}", number, error);
-                                                        })
-                                                        .ok();
-                                                }
-                                                Err(cause) => {
-                                                    error!("Error evaluating expression {}: {}", expression, cause);
-                                                }
-                                            };
-                                            Ok(None)
-                                        }
-                                        MacroContent::Comment(_) => {
-                                            // Nothing to do
-                                            Ok(None)
-                                        }
-                                    }
-                                }
-
-                                let result = process_content(content, &mut macro_context);
-                                match result {
-                                    Err(cause) => {
-                                        error!("Error processing macro content: {:?}, cause: {}", content, cause);
-                                    }
-                                    Ok(Some(primitive)) => primitive_defs.push(primitive),
-                                    Ok(None) => {}
-                                }
-                            }
-                            trace!("final macro_context: {:?}", macro_context);
-
-                            trace!("primitive_defs: {:?}", primitive_defs);
-
-                            apertures.insert(*code, LocalApertureKind::Standard(ApertureKind::Macro(primitive_defs)));
-                        } else {
-                            error!(
-                                "Aperture definition references unknown macro. macro_name: {}",
-                                macro_name
-                            );
-                        }
-                    }
-                    _ => {
-                        apertures.insert(
-                            *code,
-                            LocalApertureKind::Standard(ApertureKind::Standard(aperture.clone())),
-                        );
-                    }
-                },
-                _ => {}
-            }
-        }
-        info!("macros: {:?}", macro_definitions.len());
-
-        debug!("aperture codes: {:?}", apertures.keys());
-        info!("apertures: {:?}", apertures.len());
-
-        // Third pass: collect all primitives, handle regions, aperture-block replay and step-repeat blocks
-
-        let mut layer_primitives = Vec::new();
-        let mut current_pos = Point2::new(0.0, 0.0);
-
-        let mut current_aperture = None;
-        let mut interpolation_mode = InterpolationMode::Linear;
-        let mut quadrant_mode = QuadrantMode::Single;
-
-        // also record aperture selection errors
-        let mut aperture_selection_errors: HashSet<i32> = HashSet::new();
-
-        // regions are a special case - they are defined by aperture codes
-        let mut current_region = None;
-
-        let mut index = 0;
-
-        // set to some when the first step-repeat block is encountered
-        let mut step_repeat_state: Option<StepRepeatState> = None;
-        // not using an option here to keep the math simple
-        let mut step_repeat_offset: Vector2<f64> = Vector2::new(0.0, 0.0);
-
-        #[derive(Debug, Clone)]
-        struct ApertureBlockReplayState<'a> {
-            block: &'a BlockAperture,
-            initial_position: Point2<f64>,
-            initial_index: usize,
-            initial_offset: Vector2<f64>,
-            initial_interpolation_mode: InterpolationMode,
-            initial_quadrant_mode: QuadrantMode,
-        }
-
-        let mut aperture_block_replay_stack: Vec<ApertureBlockReplayState> = vec![];
-        let mut aperture_block_offset: Vector2<f64> = Vector2::new(0.0, 0.0);
-
-        loop {
-            trace!("aperture_block_replay_stack: {:?}", aperture_block_replay_stack);
-            if let Some(state) = aperture_block_replay_stack.last_mut() {
-                if index > state.block.range.end {
-                    trace!("completed aperture block replay");
-
-                    // The gerber spec says: "After an AB statemen[t] the graphics state remains as it is at the end of
-                    // the AB definition, except for the current point, which is undefined. (Gerber has no stack of
-                    // graphics states.)"
-                    // but let's be consistent by resetting the position to the position when the block we started.
-                    // We could just not do this, which might be more 'compliant', but inconsistent.
-
-                    current_pos = state.initial_position;
-                    interpolation_mode = state.initial_interpolation_mode;
-                    quadrant_mode = state.initial_quadrant_mode;
-
-                    // furthermore, the statement in the spec "Gerber has no stack of graphics states" is misleading,
-                    // since we have to reset the current aperture and restore the offset, both of which require
-                    // a 'stack of graphic states'.
-                    aperture_block_offset = state.initial_offset;
-                    // restore the current aperture to this one, since it may be re-used by the next flash command
-                    // before another Dxx code is encountered.
-                    current_aperture = apertures.get(&state.block.code);
-
-                    // skip the same command, otherwise we'd repeat forever
-                    index = state.initial_index + 1;
-                    aperture_block_replay_stack.pop();
-
-                    // in the case of nested blocks, we need to check again to see if we're ending the outer block, so
-                    // we `continue` here.
-                    continue;
-                }
-            }
-
-            trace!(
-                "index: {}, current_position: {}, step_repeat_offset: ({},{}), aperture_block_offset: ({},{})",
-                index,
-                current_pos,
-                step_repeat_offset.x,
-                step_repeat_offset.y,
-                aperture_block_offset.x,
-                aperture_block_offset.y
-            );
-            let Some(cmd) = commands.get(index) else { break };
-
-            match cmd {
-                Command::ExtendedCode(ExtendedCode::ApertureBlock(ApertureBlock::Open {
-                    code,
-                })) => {
-                    // We can get here on an outer block in the case of nested blocked
-                    if !aperture_block_replay_stack.is_empty() {
-                        trace!("AB (open) during replay");
-                    } else {
-                        // we're waiting for a block aperture to be selected
-                    }
-
-                    // we already discovered the block, get the corresponding block then
-                    // jump the the command after it.
-                    let block = apertures.get(code).unwrap();
-                    if let LocalApertureKind::Block(block) = block {
-                        // +1 for the AB close itself, +1 again so we start on the command after it.
-                        index = block.range.end + 2;
-                        trace!("AB (open), skipping to: {:?}", index);
+                    if arc.is_full_circle() {
+                        primitives.push(GerberPrimitive::Arc(arc));
                         continue;
-                    } else {
-                        error!("AB (open) not using an aperture block definition");
                     }
+
+                    // an arc needs a circle at each end
+                    let points = arc.generate_points();
+                    let cap = |point: &Point2<f64>| {
+                        GerberPrimitive::Circle(CircleGerberPrimitive {
+                            center: point + stroke.arc.center.to_vector(),
+                            diameter: stroke.width,
+                            exposure: Exposure::Add,
+                        })
+                    };
+                    let start_cap = cap(points.first().unwrap());
+                    let end_cap = cap(points.last().unwrap());
+
+                    primitives.extend([start_cap, GerberPrimitive::Arc(arc), end_cap]);
                 }
-                Command::ExtendedCode(ExtendedCode::ApertureBlock(ApertureBlock::Close)) => {
-                    // this shouldn't happen, since the block range should cause this to be skipped
-                    // when the AP (open) is processed
-                    error!("AB (close) encountered during 3rd pass");
-
-                    if !aperture_block_replay_stack.is_empty() {
-                        trace!("AB (close) during replay");
-                    } else {
-                        // we're waiting for a block aperture to be selected
-                    }
-                    unreachable!()
-                }
-                Command::ExtendedCode(ExtendedCode::StepAndRepeat(StepAndRepeat::Open {
-                    repeat_x,
-                    repeat_y,
-                    distance_x,
-                    distance_y,
-                })) => {
-                    if !aperture_block_replay_stack.is_empty() {
-                        trace!("SR (open) during AB replay");
-                    } else {
-                        if step_repeat_state.is_some() {
-                            error!("Step repeat open without matching close");
-                        } else {
-                            let state = StepRepeatState {
-                                initial_position: current_pos,
-                                repeat_x: *repeat_x,
-                                repeat_y: *repeat_y,
-                                distance_x: *distance_x,
-                                distance_y: *distance_y,
-                                start_index: index + 1,
-                                x_index: 0,
-                                y_index: 0,
-                            };
-                            trace!("Step-and-repeat open, state: {:?}", state);
-                            step_repeat_state = Some(state);
-                        }
-                    }
-                }
-                Command::ExtendedCode(ExtendedCode::StepAndRepeat(StepAndRepeat::Close)) => {
-                    if !aperture_block_replay_stack.is_empty() {
-                        trace!("SR (close) during AB replay");
-                    } else {
-                        if let Some(state) = &mut step_repeat_state {
-                            let mut complete = false;
-                            state.y_index += 1;
-                            if state.y_index >= state.repeat_y {
-                                state.y_index = 0;
-
-                                state.x_index += 1;
-                                if state.x_index >= state.repeat_x {
-                                    complete = true;
-                                }
-                            }
-
-                            // The gerber spec says "The current point is undefined after an SR statement."
-                            // but let's be consistent by resetting the position to the position when the
-                            // block we started, for commands AFTER the step-repeat and for commands
-                            // in the next step-repeat iteration.
-                            // We could just not do this, which might be more 'compliant', but inconsistent.
-                            current_pos = state.initial_position;
-
-                            if complete {
-                                trace!("Step-and-repeat close");
-                                step_repeat_offset = Vector2::new(0.0, 0.0);
-                                step_repeat_state = None;
-                            } else {
-                                step_repeat_offset = Vector2::new(
-                                    state.distance_x * state.x_index as f64,
-                                    state.distance_y * state.y_index as f64,
-                                );
-
-                                trace!(
-                                    "Step-and-repeat continue, state: {:?}, current_position: {:?}",
-                                    state, current_pos
-                                );
-
-                                index = state.start_index;
-                                continue;
-                            }
-                        } else {
-                            error!("Step repeat close without matching open");
-                        }
-                    }
-                }
-                Command::FunctionCode(FunctionCode::GCode(GCode::InterpolationMode(mode))) => {
-                    interpolation_mode = *mode;
-                }
-                Command::FunctionCode(FunctionCode::GCode(GCode::QuadrantMode(mode))) => {
-                    quadrant_mode = *mode;
-                }
-                Command::FunctionCode(FunctionCode::GCode(GCode::RegionMode(enabled))) => {
-                    if *enabled {
-                        // G36 - Begin Region
-                        current_region = Some(Region::new(index));
-                    } else {
-                        // G37 - End Region
-                        if let Some(region) = current_region.take() {
-                            if let Ok(primitive) = region.finalize(index) {
-                                layer_primitives.push(primitive);
-                            }
-                        }
-                    }
-                }
-
-                Command::FunctionCode(FunctionCode::DCode(DCode::SelectAperture(code))) => {
-                    current_aperture = apertures.get(&code);
-                    if current_aperture.is_none() {
-                        aperture_selection_errors.insert(*code);
-                    }
-                }
-                Command::FunctionCode(FunctionCode::DCode(DCode::Operation(operation))) => {
-                    match operation {
-                        Operation::Move(coords) => {
-                            let mut end = current_pos;
-                            Self::update_position(&mut end, coords, step_repeat_offset + aperture_block_offset);
-                            if current_region.is_some() {
-                                // In a region, a move operation starts a new path segment
-                                // However, we may not have any segments yet, i.e. G36 immediately followed by D02
-                                let mut region = current_region.take().unwrap();
-
-                                if !region.is_empty() {
-                                    if let Ok(primitive) = region.finalize(index) {
-                                        layer_primitives.push(primitive);
-                                    }
-
-                                    region = Region::new(index);
-                                }
-                                region.push(end);
-
-                                current_region = Some(region);
-                            }
-                            current_pos = end;
-                        }
-                        Operation::Interpolate(coords, offset) => {
-                            let mut end = current_pos;
-                            Self::update_position(&mut end, coords, step_repeat_offset + aperture_block_offset);
-                            if let Some(region) = &mut current_region {
-                                // Add vertex to the current region
-                                region.push(end);
-                            } else {
-                                match current_aperture {
-                                    // 2024.05 - 2.3 "Graphical objects"
-                                    // "The solid circle standard aperture is the only aperture allowed for creating draw or arc objects.
-                                    // Other standard apertures or macro apertures that fortuitously have a circular shape are not
-                                    // allowed."
-                                    Some(LocalApertureKind::Standard(ApertureKind::Standard(Aperture::Circle(
-                                        circle,
-                                    )))) => {
-                                        // get the stroke width with the aperture definition
-                                        let stroke_width = circle.diameter;
-
-                                        match interpolation_mode {
-                                            InterpolationMode::Linear => {
-                                                layer_primitives.push(GerberPrimitive::Line(LineGerberPrimitive {
-                                                    start: current_pos,
-                                                    end,
-                                                    width: stroke_width,
-                                                    exposure: Exposure::Add,
-                                                }));
-                                            }
-                                            InterpolationMode::ClockwiseCircular
-                                            | InterpolationMode::CounterclockwiseCircular => {
-                                                // Handle circular interpolation
-                                                if let Some(offset) = offset {
-                                                    // Get I and J offsets (relative to current position)
-                                                    let offset_i = offset
-                                                        .x
-                                                        .map(|x| x.into())
-                                                        .unwrap_or(0.0);
-                                                    let offset_j = offset
-                                                        .y
-                                                        .map(|y| y.into())
-                                                        .unwrap_or(0.0);
-
-                                                    // Calculate center of the arc
-                                                    let center_x = current_pos.x + offset_i;
-                                                    let center_y = current_pos.y + offset_j;
-                                                    let center = Point2::new(center_x, center_y);
-
-                                                    // Calculate radius (distance from current position to center)
-                                                    let radius = ((offset_i * offset_i) + (offset_j * offset_j)).sqrt();
-
-                                                    // Calculate start angle (from center to current position)
-                                                    let start_angle =
-                                                        (current_pos.y - center.y).atan2(current_pos.x - center.x);
-
-                                                    // Calculate end angle (from center to target position)
-                                                    let end_angle = (end.y - center.y).atan2(end.x - center.x);
-
-                                                    // Calculate sweep angle based on interpolation mode
-                                                    let mut sweep_angle = match interpolation_mode {
-                                                        InterpolationMode::ClockwiseCircular => {
-                                                            if end_angle > start_angle {
-                                                                end_angle - start_angle - 2.0 * std::f64::consts::PI
-                                                            } else {
-                                                                end_angle - start_angle
-                                                            }
-                                                        }
-                                                        InterpolationMode::CounterclockwiseCircular => {
-                                                            if end_angle < start_angle {
-                                                                end_angle - start_angle + 2.0 * std::f64::consts::PI
-                                                            } else {
-                                                                end_angle - start_angle
-                                                            }
-                                                        }
-                                                        _ => 0.0, // Should never happen
-                                                    };
-
-                                                    // Adjust for single/multi quadrant mode
-                                                    if let QuadrantMode::Single = quadrant_mode {
-                                                        // In single quadrant mode, sweep angle is always <= 90°
-                                                        if sweep_angle.abs() > std::f64::consts::PI / 2.0 {
-                                                            if sweep_angle > 0.0 {
-                                                                sweep_angle = std::f64::consts::PI / 2.0;
-                                                            } else {
-                                                                sweep_angle = -std::f64::consts::PI / 2.0;
-                                                            }
-                                                        }
-                                                    }
-
-                                                    let arc_primitive = ArcGerberPrimitive {
-                                                        center,
-                                                        radius,
-                                                        width: stroke_width,
-                                                        start_angle,
-                                                        sweep_angle,
-                                                        exposure: Exposure::Add,
-                                                    };
-
-                                                    if arc_primitive.is_full_circle() {
-                                                        // add the arc primitive
-                                                        layer_primitives.push(GerberPrimitive::Arc(arc_primitive));
-                                                    } else {
-                                                        let points = arc_primitive.generate_points();
-
-                                                        // draw a circle primitive at the start
-                                                        let start_point = points.first().unwrap();
-                                                        layer_primitives.push(GerberPrimitive::Circle(
-                                                            CircleGerberPrimitive {
-                                                                center: start_point + center.to_vector(),
-                                                                diameter: stroke_width,
-                                                                exposure: Exposure::Add,
-                                                            },
-                                                        ));
-
-                                                        layer_primitives.push(GerberPrimitive::Arc(arc_primitive));
-
-                                                        // draw a circle primitive at the end
-                                                        let end_point = points.last().unwrap();
-                                                        layer_primitives.push(GerberPrimitive::Circle(
-                                                            CircleGerberPrimitive {
-                                                                center: end_point + center.to_vector(),
-                                                                diameter: stroke_width,
-                                                                exposure: Exposure::Add,
-                                                            },
-                                                        ));
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Some(aperture) => {
-                                        warn!("Unsupported aperture for plotting. aperture: {:?}", aperture);
-                                    }
-                                    None => {
-                                        error!("No aperture selected for plotting");
-                                    }
-                                }
-                            }
-                            current_pos = end;
-                        }
-                        Operation::Flash(coords, ..) => {
-                            if current_region.is_some() {
-                                warn!("Flash operation found within region - ignoring");
-                            } else {
-                                Self::update_position(
-                                    &mut current_pos,
-                                    coords,
-                                    step_repeat_offset + aperture_block_offset,
-                                );
-
-                                if let Some(aperture) = current_aperture {
-                                    match aperture {
-                                        LocalApertureKind::Standard(ApertureKind::Macro(macro_primitives)) => {
-                                            for primitive in macro_primitives {
-                                                let mut primitive = primitive.clone();
-                                                // Update the primitive's position based on flash coordinates
-                                                match &mut primitive {
-                                                    GerberPrimitive::Polygon(PolygonGerberPrimitive {
-                                                        center,
-                                                        ..
-                                                    }) => {
-                                                        *center += Vector2::new(current_pos.x, current_pos.y);
-                                                    }
-                                                    GerberPrimitive::Circle(CircleGerberPrimitive {
-                                                        center, ..
-                                                    }) => {
-                                                        *center += Vector2::new(current_pos.x, current_pos.y);
-                                                    }
-                                                    GerberPrimitive::Arc(ArcGerberPrimitive {
-                                                        center, ..
-                                                    }) => {
-                                                        *center += Vector2::new(current_pos.x, current_pos.y);
-                                                    }
-                                                    GerberPrimitive::Rectangle(RectangleGerberPrimitive {
-                                                        origin,
-                                                        ..
-                                                    }) => {
-                                                        *origin += Vector2::new(current_pos.x, current_pos.y);
-                                                    }
-                                                    GerberPrimitive::Line(LineGerberPrimitive {
-                                                        start,
-                                                        end,
-                                                        ..
-                                                    }) => {
-                                                        *start += Vector2::new(current_pos.x, current_pos.y);
-                                                        *end += Vector2::new(current_pos.x, current_pos.y);
-                                                    }
-                                                }
-                                                trace!("flashing macro primitive: {:?}", primitive);
-                                                layer_primitives.push(primitive);
-                                            }
-                                        }
-                                        LocalApertureKind::Standard(ApertureKind::Standard(aperture)) => {
-                                            match aperture {
-                                                Aperture::Circle(Circle {
-                                                    diameter,
-                                                    hole_diameter,
-                                                }) => {
-                                                    let primitive = if let Some(hole_diameter) = hole_diameter {
-                                                        let outer_radius = diameter / 2.0;
-                                                        let inner_radius = hole_diameter / 2.0;
-
-                                                        // Mid radius should be the center of where we want our stroke
-                                                        let mid_radius = (outer_radius + inner_radius) / 2.0;
-
-                                                        // For StrokeKind::Middle, width should be exactly (outer_radius - inner_radius)
-                                                        let width = outer_radius - inner_radius;
-
-                                                        GerberPrimitive::Arc(ArcGerberPrimitive {
-                                                            center: current_pos,
-                                                            radius: mid_radius,
-                                                            width,
-                                                            start_angle: 0.0,
-                                                            sweep_angle: 2.0 * std::f64::consts::PI, // Full circle, clockwise
-                                                            exposure: Exposure::Add,
-                                                        })
-                                                    } else {
-                                                        GerberPrimitive::Circle(CircleGerberPrimitive {
-                                                            center: current_pos,
-                                                            diameter: *diameter,
-                                                            exposure: Exposure::Add,
-                                                        })
-                                                    };
-
-                                                    layer_primitives.push(primitive);
-                                                }
-
-                                                Aperture::Rectangle(rect) => {
-                                                    layer_primitives.push(GerberPrimitive::Rectangle(
-                                                        RectangleGerberPrimitive {
-                                                            origin: Point2::new(
-                                                                current_pos.x - rect.x / 2.0,
-                                                                current_pos.y - rect.y / 2.0,
-                                                            ),
-                                                            width: rect.x,
-                                                            height: rect.y,
-                                                            exposure: Exposure::Add,
-                                                        },
-                                                    ));
-                                                }
-                                                Aperture::Polygon(polygon) => {
-                                                    let radius = polygon.diameter / 2.0;
-                                                    let vertices_count = polygon.vertices as usize;
-                                                    let mut vertices = Vec::with_capacity(vertices_count);
-
-                                                    // For standard aperture polygon, we need to generate vertices
-                                                    // starting at angle 0 and moving counterclockwise
-                                                    for i in 0..vertices_count {
-                                                        let angle = (2.0 * std::f64::consts::PI * i as f64)
-                                                            / vertices_count as f64;
-                                                        let x = radius * angle.cos();
-                                                        let y = radius * angle.sin();
-
-                                                        // Apply rotation if specified
-                                                        let final_position = if let Some(rotation) = polygon.rotation {
-                                                            let rot_rad = rotation * std::f64::consts::PI / 180.0;
-                                                            let (sin_rot, cos_rot) = rot_rad.sin_cos();
-                                                            Point2::new(
-                                                                x * cos_rot - y * sin_rot,
-                                                                x * sin_rot + y * cos_rot,
-                                                            )
-                                                        } else {
-                                                            Point2::new(x, y)
-                                                        };
-
-                                                        vertices.push(final_position);
-                                                    }
-
-                                                    layer_primitives.push(GerberPrimitive::new_polygon(
-                                                        GerberPolygon {
-                                                            center: current_pos,
-                                                            vertices,
-                                                            exposure: Exposure::Add,
-                                                        },
-                                                    ));
-                                                }
-                                                Aperture::Obround(rect) => {
-                                                    // For an obround, we need to:
-                                                    // 1. Create a rectangle for the center part
-                                                    // 2. Add two circles (one at each end)
-                                                    // The longer dimension determines which way the semicircles go
-
-                                                    let (rect_width, rect_height, circle_centers) = if rect.x > rect.y {
-                                                        // Horizontal obround
-                                                        let rect_width = rect.x - rect.y; // Subtract circle diameter
-                                                        let circle_offset = rect_width / 2.0;
-                                                        (rect_width, rect.y, [
-                                                            (circle_offset, 0.0),
-                                                            (-circle_offset, 0.0),
-                                                        ])
-                                                    } else {
-                                                        // Vertical obround
-                                                        let rect_height = rect.y - rect.x; // Subtract circle diameter
-                                                        let circle_offset = rect_height / 2.0;
-                                                        (rect.x, rect_height, [
-                                                            (0.0, circle_offset),
-                                                            (0.0, -circle_offset),
-                                                        ])
-                                                    };
-
-                                                    // Add the center rectangle
-                                                    layer_primitives.push(GerberPrimitive::Rectangle(
-                                                        RectangleGerberPrimitive {
-                                                            origin: Point2::new(
-                                                                current_pos.x - rect_width / 2.0,
-                                                                current_pos.y - rect_height / 2.0,
-                                                            ),
-                                                            width: rect_width,
-                                                            height: rect_height,
-                                                            exposure: Exposure::Add,
-                                                        },
-                                                    ));
-
-                                                    // Add the end circles
-                                                    let circle_radius = rect.x.min(rect.y) / 2.0;
-                                                    for (dx, dy) in circle_centers {
-                                                        layer_primitives.push(GerberPrimitive::Circle(
-                                                            CircleGerberPrimitive {
-                                                                center: current_pos + Vector2::new(dx, dy),
-                                                                diameter: circle_radius * 2.0,
-                                                                exposure: Exposure::Add,
-                                                            },
-                                                        ));
-                                                    }
-                                                }
-                                                Aperture::Macro(code, _args) => {
-                                                    // if the aperture referred to a macro, and the macro was supported, it will have been handled by the `ApertureKind::Macro` handling.
-                                                    warn!("Unsupported macro aperture: {:?}, code: {}", aperture, code);
-                                                }
-                                            }
-                                        }
-                                        LocalApertureKind::Block(block) => {
-                                            trace!("flashing block aperture: {:?}", block);
-
-                                            let state = ApertureBlockReplayState {
-                                                block,
-                                                initial_position: current_pos,
-                                                initial_index: index,
-                                                initial_offset: aperture_block_offset,
-                                                initial_interpolation_mode: interpolation_mode,
-                                                initial_quadrant_mode: quadrant_mode,
-                                            };
-                                            aperture_block_replay_stack.push(state);
-
-                                            aperture_block_offset = current_pos.to_vector();
-                                            index = block.range.start;
-                                            continue;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-
-            index += 1;
-        }
-
-        if aperture_selection_errors.len() > 0 {
-            error!(
-                "Selecting some apertures failed; Check gerber file content and parser errors. aperture_codes: {:?}",
-                aperture_selection_errors
-            );
-        }
-
-        info!("layer_primitives: {:?}", layer_primitives.len());
-        trace!("layer_primitives: {:?}", layer_primitives);
-
-        layer_primitives
-    }
-}
-
-enum RegionError {
-    InsufficientVertices,
-}
-
-struct Region {
-    vertices: Vec<Point2<f64>>,
-    start_index: usize,
-}
-
-impl Region {
-    fn is_empty(&self) -> bool {
-        self.vertices.is_empty()
-    }
-}
-
-impl Region {
-    fn new(start_index: usize) -> Self {
-        Self {
-            vertices: Vec::new(),
-            start_index,
-        }
-    }
-
-    fn push(&mut self, point: Point2<f64>) {
-        self.vertices.push(point);
-    }
-
-    fn finalize(mut self, end_index: usize) -> Result<GerberPrimitive, RegionError> {
-        // SPEC-ISSUE: closed-vs-unclosed-regions - EasyEDA v6.5.48 does not close regions properly
-        if self.vertices.len() >= 2 {
-            let first = self.vertices.first().unwrap();
-            let last = self.vertices.last().unwrap();
-            if first != last {
-                warn!(
-                    "Unclosed region detected. start_index: {}, end_index: {}, first: {}, last: {}",
-                    self.start_index, end_index, first, last
-                );
-            } else {
-                // `GerberPolygon` expects an un-closed polygon vertices, so REMOVE the last coordinate from the vertices
-                self.vertices.pop();
+                ObjectShape::Region(contours) => primitives.extend(contours.iter().filter_map(|contour| {
+                    let vertices = flatten_contour(&contour.transformed(transform), curve_tolerance);
+                    GerberPrimitive::from_vertices(vertices)
+                })),
             }
         }
 
-        trace!("current_region_vertices: {:?}", self.vertices);
+        info!("layer_primitives: {:?}", primitives.len());
+        trace!("layer_primitives: {:?}", primitives);
 
-        if self.vertices.len() < 3 {
-            return Err(RegionError::InsufficientVertices);
-        }
-
-        // Find bounding box
-        let min_x = self
-            .vertices
-            .iter()
-            .map(|position| position.x)
-            .fold(f64::INFINITY, f64::min);
-        let max_x = self
-            .vertices
-            .iter()
-            .map(|position| position.x)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let min_y = self
-            .vertices
-            .iter()
-            .map(|position| position.y)
-            .fold(f64::INFINITY, f64::min);
-        let max_y = self
-            .vertices
-            .iter()
-            .map(|position| position.y)
-            .fold(f64::NEG_INFINITY, f64::max);
-
-        // Calculate center from bounding box
-        let center_x = (min_x + max_x) / 2.0;
-        let center_y = (min_y + max_y) / 2.0;
-
-        let center = Vector2::new(center_x, center_y);
-
-        // Make vertices relative to center
-        let relative_vertices: Vec<Point2<f64>> = self
-            .vertices
-            .iter()
-            .map(|position| *position - center)
-            .collect();
-
-        let polygon = GerberPrimitive::new_polygon(GerberPolygon {
-            center: Point2::new(center_x, center_y),
-            vertices: relative_vertices,
-            exposure: Exposure::Add,
-        });
-
-        Ok(polygon)
+        primitives
     }
-}
-
-#[derive(Debug)]
-enum ApertureKind {
-    Standard(Aperture),
-    Macro(Vec<GerberPrimitive>),
 }
 
 #[derive(Debug, Clone)]
@@ -1558,10 +467,10 @@ pub struct PolygonGeometry {
 
 #[derive(Debug)]
 pub struct GerberPolygon {
-    center: Point2<f64>,
+    pub(crate) center: Point2<f64>,
     /// Relative to center
-    vertices: Vec<Point2<f64>>,
-    exposure: Exposure,
+    pub(crate) vertices: Vec<Point2<f64>>,
+    pub(crate) exposure: Exposure,
 }
 
 impl GerberPolygon {
@@ -1573,7 +482,113 @@ impl GerberPolygon {
 }
 
 impl GerberPrimitive {
-    fn new_polygon(polygon: GerberPolygon) -> Self {
+    pub fn exposure(&self) -> Exposure {
+        match self {
+            GerberPrimitive::Circle(primitive) => primitive.exposure,
+            GerberPrimitive::Rectangle(primitive) => primitive.exposure,
+            GerberPrimitive::Line(primitive) => primitive.exposure,
+            GerberPrimitive::Arc(primitive) => primitive.exposure,
+            GerberPrimitive::Polygon(primitive) => primitive.exposure,
+        }
+    }
+
+    pub fn transformed(&self, transform: &ObjectTransform) -> Self {
+        let scale = transform.scale();
+
+        match self {
+            GerberPrimitive::Circle(circle) => GerberPrimitive::Circle(CircleGerberPrimitive {
+                center: transform.apply(circle.center),
+                diameter: circle.diameter * scale,
+                exposure: circle.exposure,
+            }),
+            GerberPrimitive::Line(line) => GerberPrimitive::Line(LineGerberPrimitive {
+                start: transform.apply(line.start),
+                end: transform.apply(line.end),
+                width: line.width * scale,
+                exposure: line.exposure,
+            }),
+            GerberPrimitive::Arc(arc) => GerberPrimitive::Arc(ArcGerberPrimitive {
+                center: transform.apply(arc.center),
+                radius: arc.radius * scale,
+                width: arc.width * scale,
+                start_angle: transform.apply_to_angle(arc.start_angle),
+                sweep_angle: match transform.is_mirrored() {
+                    true => -arc.sweep_angle,
+                    false => arc.sweep_angle,
+                },
+                exposure: arc.exposure,
+            }),
+            GerberPrimitive::Rectangle(rectangle) if transform.is_translation_only() => {
+                GerberPrimitive::Rectangle(RectangleGerberPrimitive {
+                    origin: transform.apply(rectangle.origin),
+                    ..rectangle.clone()
+                })
+            }
+            GerberPrimitive::Rectangle(rectangle) => {
+                let half_width = rectangle.width / 2.0;
+                let half_height = rectangle.height / 2.0;
+                let linear = transform.without_translation();
+
+                GerberPrimitive::new_polygon(GerberPolygon {
+                    center: transform.apply(rectangle.origin + Vector2::new(half_width, half_height)),
+                    vertices: [
+                        Point2::new(-half_width, -half_height),
+                        Point2::new(half_width, -half_height),
+                        Point2::new(half_width, half_height),
+                        Point2::new(-half_width, half_height),
+                    ]
+                    .map(|vertex| linear.apply(vertex))
+                    .to_vec(),
+                    exposure: rectangle.exposure,
+                })
+            }
+            GerberPrimitive::Polygon(polygon) if transform.is_translation_only() => {
+                GerberPrimitive::Polygon(PolygonGerberPrimitive {
+                    center: transform.apply(polygon.center),
+                    ..polygon.clone()
+                })
+            }
+            GerberPrimitive::Polygon(polygon) => {
+                let linear = transform.without_translation();
+
+                GerberPrimitive::new_polygon(GerberPolygon {
+                    center: transform.apply(polygon.center),
+                    vertices: polygon
+                        .geometry
+                        .relative_vertices
+                        .iter()
+                        .map(|vertex| linear.apply(*vertex))
+                        .collect(),
+                    exposure: polygon.exposure,
+                })
+            }
+        }
+    }
+
+    /// Returns `None` if there aren't enough vertices.
+    fn from_vertices(vertices: Vec<Point2<f64>>) -> Option<Self> {
+        if vertices.len() < 3 {
+            return None;
+        }
+
+        // Make vertices relative to the center of the bounding box
+        let bounding_box = BoundingBox::from_points(&vertices);
+        let center = Point2::new(
+            (bounding_box.min.x + bounding_box.max.x) / 2.0,
+            (bounding_box.min.y + bounding_box.max.y) / 2.0,
+        );
+
+        Some(GerberPrimitive::new_polygon(GerberPolygon {
+            center,
+            vertices: vertices
+                .into_iter()
+                .map(|vertex| vertex - center.coords)
+                .collect(),
+            exposure: Exposure::Add,
+        }))
+    }
+
+    pub(crate) fn new_polygon(polygon: GerberPolygon) -> Self {
         trace!("new_polygon: {:?}", polygon);
         let is_convex = polygon.is_convex();
         let mut relative_vertices = polygon.vertices;
@@ -1617,8 +632,8 @@ mod circular_plotting_tests {
     use std::f64::consts::{FRAC_PI_2, PI};
 
     use gerber_types::{
-        Command, CoordinateFormat, CoordinateMode, CoordinateNumber, CoordinateOffset, Coordinates, DCode, GCode,
-        InterpolationMode, Operation, Unit, ZeroOmission,
+        Aperture, ApertureDefinition, Circle, Command, CoordinateFormat, CoordinateMode, CoordinateNumber,
+        CoordinateOffset, Coordinates, DCode, GCode, InterpolationMode, Operation, Unit, ZeroOmission,
     };
 
     use super::*;

@@ -50,6 +50,16 @@ Currently only egui is supported, but the code could be adapted for other render
 
 Multi-layer rendering is supported, just create multiple `GerberRenderer` instances and call `paint_layer` for each one. 
 
+## Images
+
+The objects in a gerber file are combined to create the final image, as they would be on photographic film, use
+`GerberLayer::image()` to access it. The image consists of filled shapes with holes, which do not overlap, and doesn't
+depend on egui, so it can be used to draw or export the layer using other methods.
+
+The image supports dark/clear polarity (LP), exposure in macros, and holes in all standard apertures.
+
+Note: `GerberRenderer` doesn't use the image yet, so clear objects are still drawn as if they were dark.
+
 ## Status
 
 Renders many gerbers files, but not all gerber commands and features are supported yet, see below.  The MakerPnP project
@@ -81,6 +91,7 @@ The list of supported features will be improved as developer time permits, if yo
 | ✅         | Circular plotting (G02/G03)          | Currently only with circle aperture |
 | ✅         | Step-repeat blocks (SR)              |                                     |
 | ✅         | Block aperture (AB)                  | Including nesting                   |
+| ✅         | Mirroring/Rotation/Scaling (LM/LR/LS) |                                     |
 
 ### Other UI/Rendering features
 
@@ -96,7 +107,8 @@ The list of supported features will be improved as developer time permits, if yo
 | Supported | Feature                              | Notes                                   |
 |-----------|--------------------------------------|-----------------------------------------|
 | ❌         | Thermal primitive                    |                                         |
-| ❌         | Exposure                             | Currently only additive in the renderer |
+| ❌         | Exposure                             | Supported by the image, currently only additive in the renderer |
+| ❌         | Polarity (LP)                        | Supported by the image, not yet used by the renderer |
 
 ### Unsupported deprecated features
 

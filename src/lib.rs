@@ -1,7 +1,11 @@
 mod color;
 mod expressions;
 mod geometry;
+mod image;
+mod interpreter;
 mod layer;
+mod macros;
+mod objects;
 mod spacial;
 mod types;
 
@@ -24,6 +28,7 @@ pub use gerber_parser;
 /// re-export 'gerber_types' crate
 #[cfg(feature = "types")]
 pub use gerber_types;
+pub use image::*;
 pub use layer::*;
 #[cfg(feature = "egui")]
 pub use renderer::*;

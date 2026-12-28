@@ -1,0 +1,365 @@
+//! The ordered stream of graphical objects described by section 2.3 of the gerber spec (2024.05).
+//!
+//! Objects retain their exact definition (diameters, arc centers, etc.), curves are only flattened when the objects are
+//! converted into something else, e.g. a [`GerberImage`](crate::GerberImage).
+
+use std::f64::consts::{FRAC_PI_2, PI};
+use std::sync::Arc;
+
+use gerber_types::{InterpolationMode, Mirroring, Polarity, QuadrantMode};
+use nalgebra::{Matrix2, Point2, Vector2};
+
+use crate::layer::GerberPrimitive;
+
+/// A combination of mirroring, rotation, uniform scaling and translation (applied in that order)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ObjectTransform {
+    linear: Matrix2<f64>,
+    translation: Vector2<f64>,
+}
+
+impl ObjectTransform {
+    pub fn identity() -> Self {
+        Self::from_translation(Vector2::new(0.0, 0.0))
+    }
+
+    pub fn from_translation(translation: Vector2<f64>) -> Self {
+        Self {
+            linear: Matrix2::identity(),
+            translation,
+        }
+    }
+
+    pub fn without_translation(&self) -> Self {
+        Self {
+            translation: Vector2::new(0.0, 0.0),
+            ..*self
+        }
+    }
+
+    pub fn linear(&self) -> &Matrix2<f64> {
+        &self.linear
+    }
+
+    pub fn translation(&self) -> &Vector2<f64> {
+        &self.translation
+    }
+
+    pub fn apply(&self, point: Point2<f64>) -> Point2<f64> {
+        if self.is_translation_only() {
+            // avoids needless floating point noise
+            return point + self.translation;
+        }
+        Point2::from(self.linear * point.coords + self.translation)
+    }
+
+    /// Returns a transform which applies `self` first, and then `outer`.
+    pub fn then(&self, outer: &ObjectTransform) -> Self {
+        Self {
+            linear: outer.linear * self.linear,
+            translation: outer
+                .apply(Point2::from(self.translation))
+                .coords,
+        }
+    }
+
+    pub fn is_translation_only(&self) -> bool {
+        self.linear == Matrix2::identity()
+    }
+
+    pub fn is_mirrored(&self) -> bool {
+        self.linear.m11 * self.linear.m22 < self.linear.m12 * self.linear.m21
+    }
+
+    pub fn scale(&self) -> f64 {
+        // the scaling is always uniform, so either column will do.
+        self.linear.m11.hypot(self.linear.m21)
+    }
+
+    /// Transform a direction.
+    ///
+    /// * `angle` in radians.
+    pub fn apply_to_angle(&self, angle: f64) -> f64 {
+        if self.is_translation_only() {
+            return angle;
+        }
+        let (sin, cos) = angle.sin_cos();
+        let direction = self.linear * Vector2::new(cos, sin);
+        direction.y.atan2(direction.x)
+    }
+}
+
+/// The graphics state parameters which are set by the LP, LM, LR and LS commands.
+///
+/// Spec 4.9.1 "The apertures are mirrored/rotated/scaled around the flash point according to the transformation
+/// parameters and then used as such in flashes, draws and arcs. Mirroring is performed before rotation."
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TransformationParameters {
+    pub polarity: Polarity,
+    pub mirroring: Mirroring,
+    /// in degrees, counter-clockwise
+    pub rotation: f64,
+    pub scale: f64,
+}
+
+impl Default for TransformationParameters {
+    fn default() -> Self {
+        Self {
+            polarity: Polarity::Dark,
+            mirroring: Mirroring::None,
+            rotation: 0.0,
+            scale: 1.0,
+        }
+    }
+}
+
+impl TransformationParameters {
+    pub fn to_flash_transform(&self, position: Point2<f64>) -> ObjectTransform {
+        let (mirror_x, mirror_y) = match self.mirroring {
+            Mirroring::None => (1.0, 1.0),
+            Mirroring::X => (-1.0, 1.0),
+            Mirroring::Y => (1.0, -1.0),
+            Mirroring::XY => (-1.0, -1.0),
+        };
+
+        // `sin_cos` isn't exact for quarter turns, which are by far the most frequently used rotations.
+        let (sin, cos) = match self.rotation.rem_euclid(360.0) {
+            0.0 => (0.0, 1.0),
+            90.0 => (1.0, 0.0),
+            180.0 => (0.0, -1.0),
+            270.0 => (-1.0, 0.0),
+            degrees => degrees.to_radians().sin_cos(),
+        };
+
+        #[rustfmt::skip]
+        let linear = Matrix2::new(
+            cos * mirror_x, -sin * mirror_y,
+            sin * mirror_x, cos * mirror_y,
+        ) * self.scale;
+
+        ObjectTransform {
+            linear,
+            translation: position.coords,
+        }
+    }
+}
+
+pub(crate) fn toggle_polarity(polarity: Polarity) -> Polarity {
+    match polarity {
+        Polarity::Dark => Polarity::Clear,
+        Polarity::Clear => Polarity::Dark,
+    }
+}
+
+/// See [`ObjectShape`] for the shapes.
+///
+/// Cloning is cheap.
+#[derive(Debug, Clone)]
+pub(crate) struct GraphicalObject {
+    pub polarity: Polarity,
+    pub transform: ObjectTransform,
+    pub shape: ObjectShape,
+}
+
+impl GraphicalObject {
+    /// Create a copy of an object that's part of a block.
+    ///
+    /// Spec 4.11 "If the polarity is dark (LPD) when the block is flashed then the block aperture is inserted as is. If
+    /// the polarity is clear (LPC) then the polarity of all objects in the block is toggled"
+    pub fn replicate(&self, transform: &ObjectTransform, block_polarity: Polarity) -> Self {
+        Self {
+            polarity: match block_polarity {
+                Polarity::Dark => self.polarity,
+                Polarity::Clear => toggle_polarity(self.polarity),
+            },
+            transform: self.transform.then(transform),
+            shape: self.shape.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ObjectShape {
+    /// The aperture's origin is at 0,0
+    Flash(Arc<FlashAperture>),
+    Draw(DrawStroke),
+    Arc(ArcStroke),
+    Region(Arc<Vec<Contour>>),
+}
+
+/// An aperture which creates a single object when flashed, i.e. everything except block apertures.
+#[derive(Debug)]
+pub(crate) struct FlashAperture {
+    /// Relative to 0,0.
+    ///
+    /// Primitives which have their exposure 'off' only erase the preceding primitives of the *same* aperture.
+    pub primitives: Vec<GerberPrimitive>,
+    /// A hole in the center, which is NOT included in the primitives.
+    pub hole_diameter: Option<f64>,
+}
+
+/// A straight line, stroked with a circle.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DrawStroke {
+    pub start: Point2<f64>,
+    pub end: Point2<f64>,
+    pub width: f64,
+}
+
+impl DrawStroke {
+    pub fn transformed(&self, transform: &ObjectTransform) -> Self {
+        Self {
+            start: transform.apply(self.start),
+            end: transform.apply(self.end),
+            width: self.width * transform.scale(),
+        }
+    }
+}
+
+/// An arc, stroked with a circle.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ArcStroke {
+    pub arc: ArcGeometry,
+    pub width: f64,
+}
+
+impl ArcStroke {
+    pub fn transformed(&self, transform: &ObjectTransform) -> Self {
+        Self {
+            arc: self.arc.transformed(transform),
+            width: self.width * transform.scale(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ArcGeometry {
+    pub center: Point2<f64>,
+    pub radius: f64,
+    /// in radians
+    pub start_angle: f64,
+    /// in radians, positive = counter-clockwise. 0.0 = full circle
+    pub sweep_angle: f64,
+}
+
+impl ArcGeometry {
+    /// * `offset` the I and J parameters, relative to `start`.
+    ///
+    /// Returns `None` for linear interpolation.
+    pub fn from_interpolation(
+        start: Point2<f64>,
+        end: Point2<f64>,
+        offset: Vector2<f64>,
+        interpolation_mode: InterpolationMode,
+        quadrant_mode: QuadrantMode,
+    ) -> Option<Self> {
+        let center = start + offset;
+
+        // Calculate radius (distance from start position to center)
+        let radius = ((offset.x * offset.x) + (offset.y * offset.y)).sqrt();
+
+        let start_angle = (start.y - center.y).atan2(start.x - center.x);
+        let end_angle = (end.y - center.y).atan2(end.x - center.x);
+
+        // Calculate sweep angle based on interpolation mode
+        let mut sweep_angle = match interpolation_mode {
+            InterpolationMode::Linear => return None,
+            InterpolationMode::ClockwiseCircular if end_angle > start_angle => end_angle - start_angle - 2.0 * PI,
+            InterpolationMode::CounterclockwiseCircular if end_angle < start_angle => {
+                end_angle - start_angle + 2.0 * PI
+            }
+            _ => end_angle - start_angle,
+        };
+
+        // In single quadrant mode, sweep angle is always <= 90°
+        if let QuadrantMode::Single = quadrant_mode {
+            sweep_angle = sweep_angle.clamp(-FRAC_PI_2, FRAC_PI_2);
+        }
+
+        Some(Self {
+            center,
+            radius,
+            start_angle,
+            sweep_angle,
+        })
+    }
+
+    pub fn transformed(&self, transform: &ObjectTransform) -> Self {
+        Self {
+            center: transform.apply(self.center),
+            radius: self.radius * transform.scale(),
+            start_angle: transform.apply_to_angle(self.start_angle),
+            sweep_angle: match transform.is_mirrored() {
+                true => -self.sweep_angle,
+                false => self.sweep_angle,
+            },
+        }
+    }
+
+    /// Direction from the center to the end of the arc.
+    pub fn end_angle(&self) -> f64 {
+        self.start_angle + self.sweep_angle
+    }
+
+    /// Spec 4.7.2 "When start point and end point coincide the result is a full 360° arc"
+    ///
+    /// However, we avoid being too strict due to rounding errors.
+    pub fn is_full_circle(&self) -> bool {
+        const EPSILON: f64 = 1e-10;
+
+        let sweep = self.sweep_angle.abs();
+        sweep < EPSILON || (sweep - 2.0 * PI).abs() < EPSILON
+    }
+}
+
+/// A closed sequence of connected segments, the last segment ends at `start`.
+#[derive(Debug, Clone)]
+pub(crate) struct Contour {
+    pub start: Point2<f64>,
+    pub segments: Vec<ContourSegment>,
+}
+
+impl Contour {
+    pub fn transformed(&self, transform: &ObjectTransform) -> Self {
+        Self {
+            start: transform.apply(self.start),
+            segments: self
+                .segments
+                .iter()
+                .map(|segment| match segment {
+                    ContourSegment::Line {
+                        end,
+                    } => ContourSegment::Line {
+                        end: transform.apply(*end),
+                    },
+                    ContourSegment::Arc {
+                        end,
+                        arc,
+                    } => ContourSegment::Arc {
+                        end: transform.apply(*end),
+                        arc: arc.transformed(transform),
+                    },
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ContourSegment {
+    Line { end: Point2<f64> },
+    Arc { end: Point2<f64>, arc: ArcGeometry },
+}
+
+impl ContourSegment {
+    pub fn end(&self) -> Point2<f64> {
+        match self {
+            ContourSegment::Line {
+                end,
+            }
+            | ContourSegment::Arc {
+                end, ..
+            } => *end,
+        }
+    }
+}
