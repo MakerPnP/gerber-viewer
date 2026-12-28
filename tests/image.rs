@@ -179,6 +179,15 @@ fn macro_flashed_with_clear_polarity() {
     assert_points(&image, &[(0.0, 0.0), (9.0, 9.0)], &[(4.0, 4.0), (0.0, 3.0)]);
 }
 
+/// Spec 4.5.1.5 "The primitive is rotated around the origin of the macro definition, i.e. (0, 0) point of macro
+/// coordinates."
+#[test]
+fn macro_center_line_rotates_around_the_macro_origin() {
+    let image = build_image("%AMLine*\n21,1,4,1,10,0,90*%\n%ADD10Line*%\nD10*\nX0Y0D03*\n");
+
+    assert_bounding_box(image.bounding_box(), (-0.5, 8.0), (0.5, 12.0));
+}
+
 #[rstest]
 #[case("C,4X2", PI * 4.0)]
 #[case("R,4X6X2", 24.0)]

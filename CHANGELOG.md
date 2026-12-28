@@ -18,6 +18,7 @@ Possible log types:
 - [added] Added `GerberLayer::with_image_options`, to specify the tolerance used when curves are converted to lines.
 - [added] Support for object mirroring, rotation and scaling (LM, LR, LS).
 - [changed] `GerberLayer::bounding_box` excludes areas that have been cleared.
+- [fixed] Center-line macro primitives are now rotated around the macro origin, as per the spec, instead of their center.
 - [fixed] Arcs in regions are no longer replaced with a straight line.
 - [fixed] Step-repeat blocks and block apertures now use the graphics state from when they were defined.
 

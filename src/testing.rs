@@ -64,6 +64,14 @@ pub mod geometry {
         (edges, midpoints)
     }
 
+    /// Rotate a point around 0,0.
+    ///
+    /// * `degrees` positive = counter-clockwise.
+    pub fn rotate_point((x, y): (f64, f64), degrees: f64) -> (f64, f64) {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        (x * cos - y * sin, x * sin + y * cos)
+    }
+
     pub fn compute_center_based_rotations(midpoints: &[(f64, f64)], shape_center: (f64, f64)) -> Vec<f64> {
         midpoints
             .iter()
@@ -192,7 +200,9 @@ mod macros {
     };
     use log::trace;
 
-    use crate::testing::geometry::{calculate_alternating_points, compute_edge_rotations, extract_edges_and_midpoints};
+    use crate::testing::geometry::{
+        calculate_alternating_points, compute_edge_rotations, extract_edges_and_midpoints, rotate_point,
+    };
 
     /// used to generate code for demo gerber files
     #[allow(dead_code)]
@@ -240,10 +250,7 @@ mod macros {
         let mut content = vec![
             MacroContent::Comment("$1 = outer diameter (scale)".to_string()),
             MacroContent::Comment("$2 = line width".to_string()),
-            MacroContent::Comment("$3 = cos(rotation in degrees)".to_string()),
-            MacroContent::Comment("$4 = sin(rotation in degrees)".to_string()),
-            MacroContent::Comment("$5 = rotation in degrees".to_string()),
-            MacroContent::Comment("gerber expressions do not support trigonometry functions like sin/cos, so they have to be pre-computed and supplied".to_string()),
+            MacroContent::Comment("$3 = rotation in degrees".to_string()),
         ];
 
         let center_x = 0.0;
@@ -275,7 +282,7 @@ mod macros {
                         MacroDecimal::Expression(format!("$1x{:.6}", x)),
                         MacroDecimal::Expression(format!("$1x{:.6}", y)),
                     ),
-                    angle: Some(MacroDecimal::Variable(5)),
+                    angle: Some(MacroDecimal::Variable(3)),
                 });
                 circle_item
             };
@@ -295,7 +302,7 @@ mod macros {
                         MacroDecimal::Expression(format!("$1x{:.6}", mid_x)),
                         MacroDecimal::Expression(format!("$1x{:.6}", mid_y)),
                     ),
-                    angle: Some(MacroDecimal::Variable(5)),
+                    angle: Some(MacroDecimal::Variable(3)),
                 });
                 content.push(circle_item);
             }
@@ -318,6 +325,9 @@ mod macros {
                 dx, dy, length, angle_deg, rotation
             );
 
+            // the center is rotated too, since primitives are rotated around the macro origin.
+            let (center_x, center_y) = rotate_point((*mid_x, *mid_y), -rotation);
+
             let circle_item = MacroContent::CenterLine(CenterLinePrimitive {
                 exposure: MacroBoolean::Value(true),
                 dimensions: (
@@ -325,11 +335,11 @@ mod macros {
                     MacroDecimal::Variable(2),
                 ),
                 center: (
-                    MacroDecimal::Expression(format!("$1x({:.6}x$3-{:.6}x$4)", mid_x, mid_y)),
-                    MacroDecimal::Expression(format!("$1x({:.6}x$4+{:.6}x$3)", mid_x, mid_y)),
+                    MacroDecimal::Expression(format!("$1x{:.6}", center_x)),
+                    MacroDecimal::Expression(format!("$1x{:.6}", center_y)),
                 ),
                 // here, we're using the same precision for rotation as the points themselves
-                angle: MacroDecimal::Expression(format!("{:.6}+$5", rotation)),
+                angle: MacroDecimal::Expression(format!("{:.6}+$3", rotation)),
             });
             content.push(circle_item);
         }
@@ -349,7 +359,7 @@ mod macros {
 
         use crate::testing::dump_gerber_source;
         use crate::testing::geometry::{
-            calculate_alternating_points, compute_edge_rotations, extract_edges_and_midpoints,
+            calculate_alternating_points, compute_edge_rotations, extract_edges_and_midpoints, rotate_point,
         };
 
         /// A 5-point star, in this case, a pentagram, can be calculated from 10 points along the circumference of 2 circles.
@@ -367,10 +377,7 @@ mod macros {
             let mut content = vec![
                 MacroContent::Comment("$1 = outer diameter (scale)".to_string()),
                 MacroContent::Comment("$2 = line width".to_string()),
-                MacroContent::Comment("$3 = cos(rotation in degrees)".to_string()),
-                MacroContent::Comment("$4 = sin(rotation in degrees)".to_string()),
-                MacroContent::Comment("$5 = rotation in degrees".to_string()),
-                MacroContent::Comment("gerber expressions do not support trigonometry functions like sin/cos, so they have to be pre-computed and supplied".to_string()),
+                MacroContent::Comment("$3 = rotation in degrees".to_string()),
             ];
 
             content.push(MacroContent::Comment("end-points".to_string()));
@@ -393,7 +400,7 @@ mod macros {
                             MacroDecimal::Expression(format!("$1x{:.6}", x)),
                             MacroDecimal::Expression(format!("$1x{:.6}", y)),
                         ),
-                        angle: Some(MacroDecimal::Variable(5)),
+                        angle: Some(MacroDecimal::Variable(3)),
                     });
                     circle_item
                 };
@@ -412,7 +419,7 @@ mod macros {
                         MacroDecimal::Expression(format!("$1x{:.6}", mid_x)),
                         MacroDecimal::Expression(format!("$1x{:.6}", mid_y)),
                     ),
-                    angle: Some(MacroDecimal::Variable(5)),
+                    angle: Some(MacroDecimal::Variable(3)),
                 });
                 content.push(circle_item);
             }
@@ -436,6 +443,9 @@ mod macros {
                     index, dx, dy, length, angle_deg, rotation
                 );
 
+                // the center is rotated too, since primitives are rotated around the macro origin.
+                let (center_x, center_y) = rotate_point((*mid_x, *mid_y), -rotation);
+
                 let circle_item = MacroContent::CenterLine(CenterLinePrimitive {
                     exposure: MacroBoolean::Value(true),
                     dimensions: (
@@ -443,11 +453,11 @@ mod macros {
                         MacroDecimal::Variable(2),
                     ),
                     center: (
-                        MacroDecimal::Expression(format!("$1x({:.6}x$3-{:.6}x$4)", mid_x, mid_y)),
-                        MacroDecimal::Expression(format!("$1x({:.6}x$4+{:.6}x$3)", mid_x, mid_y)),
+                        MacroDecimal::Expression(format!("$1x{:.6}", center_x)),
+                        MacroDecimal::Expression(format!("$1x{:.6}", center_y)),
                     ),
                     // here, we're using the same precision for rotation as the points themselves
-                    angle: MacroDecimal::Expression(format!("{:.6}+$5", rotation)),
+                    angle: MacroDecimal::Expression(format!("{:.6}+$3", rotation)),
                 });
                 content.push(circle_item);
             }

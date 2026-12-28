@@ -197,8 +197,12 @@ fn process_content(
                 })
                 .collect();
 
+            // Rotation is around the macro origin (0,0), not the center of the line
+            let rotated_center_x = center_x * cos_theta - center_y * sin_theta;
+            let rotated_center_y = center_x * sin_theta + center_y * cos_theta;
+
             Ok(Some(GerberPrimitive::new_polygon(GerberPolygon {
-                center: Point2::new(center_x, center_y),
+                center: Point2::new(rotated_center_x, rotated_center_y),
                 vertices,
                 exposure: macro_boolean_to_bool(&center_line.exposure, macro_context)?.into(),
             })))
