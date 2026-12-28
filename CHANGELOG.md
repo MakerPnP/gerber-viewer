@@ -14,9 +14,12 @@ Possible log types:
 ### Unreleased
 
 - [added] Added `GerberImage`, the final image of a layer, with polarity (LP) and macro exposure taken into account. See
-  `GerberLayer::image`. The egui renderer does not use it yet.
+  `GerberLayer::image`.
+- [added] Added `GerberLayer::prepare_for_rendering`, so that the UI isn't blocked when a layer is first rendered.
 - [added] Added `GerberLayer::with_image_options`, to specify the tolerance used when curves are converted to lines.
 - [added] Support for object mirroring, rotation and scaling (LM, LR, LS).
+- [changed] `GerberRenderer` now draws the final image, so clear objects and macro exposure are rendered correctly. The
+  individual shapes are only drawn when `RenderConfiguration::use_unique_shape_colors` is enabled.
 - [changed] `GerberLayer::bounding_box` excludes areas that have been cleared.
 - [fixed] Center-line macro primitives are now rotated around the macro origin, as per the spec, instead of their center.
 - [fixed] Arcs in regions are no longer replaced with a straight line.

@@ -18,6 +18,8 @@ use log::warn;
 use nalgebra::{Point2, Vector2};
 
 use crate::geometry::{BoundingBox, flatten_arc_interior, flatten_circle, flatten_contour};
+#[cfg(feature = "egui")]
+use crate::image_mesh::{ImageMesh, MeshOptions};
 use crate::layer::{GerberPrimitive, WithBoundingBox};
 use crate::objects::{ArcStroke, DrawStroke, FlashAperture, GraphicalObject, ObjectShape, ObjectTransform};
 use crate::types::Exposure;
@@ -60,6 +62,11 @@ pub struct GerberImage {
     bounding_box: BoundingBox,
     /// true when there weren't any objects that have an area, as opposed to everything having been cleared.
     is_blank: bool,
+    #[cfg(feature = "egui")]
+    unit: Unit,
+    /// Created when needed
+    #[cfg(feature = "egui")]
+    mesh: std::sync::OnceLock<Arc<ImageMesh>>,
 }
 
 /// A single filled area, with zero or more holes.
@@ -127,6 +134,20 @@ impl GerberImage {
         self.shapes.is_empty()
     }
 
+    #[cfg(feature = "egui")]
+    pub(crate) fn mesh(&self) -> &ImageMesh {
+        self.mesh.get_or_init(|| {
+            let units_per_millimeter = match self.unit {
+                Unit::Millimeters => 1.0,
+                Unit::Inches => 1.0 / MILLIMETERS_PER_INCH,
+            };
+            Arc::new(ImageMesh::new(self, MeshOptions {
+                max_thickness: 1.0 * units_per_millimeter,
+                min_thickness: 0.005 * units_per_millimeter,
+            }))
+        })
+    }
+
     pub(crate) fn is_blank(&self) -> bool {
         self.is_blank
     }
@@ -183,10 +204,10 @@ impl GerberImage {
             film.expose(object.polarity, contours);
         }
 
-        Self::from_film(film, &tracer.grid, is_blank)
+        Self::from_film(film, &tracer.grid, is_blank, unit)
     }
 
-    fn from_film(film: Film, grid: &Grid, is_blank: bool) -> Self {
+    fn from_film(film: Film, grid: &Grid, is_blank: bool, #[allow(unused)] unit: Unit) -> Self {
         let mut bounding_box = BoundingBox::default();
 
         let shapes = film
@@ -216,6 +237,10 @@ impl GerberImage {
             shapes,
             bounding_box,
             is_blank,
+            #[cfg(feature = "egui")]
+            unit,
+            #[cfg(feature = "egui")]
+            mesh: Default::default(),
         }
     }
 }

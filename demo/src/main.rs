@@ -80,6 +80,16 @@ impl Settings {
         }
     }
 
+    /// Show the final image, instead of the individual shapes that were used to create it.
+    fn image_settings() -> Self {
+        Self {
+            use_unique_shape_colors: false,
+            zoom_factor: 0.75,
+
+            ..Default::default()
+        }
+    }
+
     #[allow(dead_code)]
     fn local_file_settings() -> Self {
         Self {
@@ -190,6 +200,21 @@ impl GerberViewerInstance {
                 .map(|coords| format!("X:{:.6}, Y:{:.6}", coords.x, coords.y))
                 .unwrap_or("None".to_string());
             ui.label(format!("Coordinates: {}", message));
+
+            ui.horizontal_wrapped(|ui| {
+                let RenderConfiguration {
+                    use_unique_shape_colors,
+                    use_shape_numbering,
+                    use_vertex_numbering,
+                    use_shape_bboxes,
+                } = &mut self.renderer_configuration;
+
+                ui.checkbox(use_unique_shape_colors, "Unique shape colors")
+                    .on_hover_text("Shows the individual shapes instead of the final image");
+                ui.checkbox(use_shape_numbering, "Shape numbers");
+                ui.checkbox(use_vertex_numbering, "Vertex numbers");
+                ui.checkbox(use_shape_bboxes, "Bounding boxes");
+            });
         });
 
         egui::CentralPanel::default()
@@ -331,6 +356,8 @@ impl GerberViewerInstance {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum DemoKind {
     Primary,
+    PolarityRing,
+    PolarityHoles,
     MirroringRotationScaling,
     ApertureBlockSimple,
     ApertureBlockNested,
@@ -401,6 +428,18 @@ impl DemoApp {
                 "Playground",
                 include_str!("../assets/playground.gbr"),
                 Default::default(),
+            ),
+            Demo::new(
+                DemoKind::PolarityRing,
+                "Polarity - Ring",
+                include_str!("../assets/polarity-ring.gbr"),
+                Settings::image_settings(),
+            ),
+            Demo::new(
+                DemoKind::PolarityHoles,
+                "Polarity - Holes",
+                include_str!("../assets/polarity-holes.gbr"),
+                Settings::image_settings(),
             ),
             Demo::new(
                 DemoKind::ApertureBlockSimple,

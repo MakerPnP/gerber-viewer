@@ -5,9 +5,10 @@ use egui::epaint::emath::Align2;
 use egui::epaint::{
     Color32, ColorMode, FontId, Mesh, PathShape, PathStroke, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, Vertex,
 };
-use nalgebra::{Matrix3, Point2, Vector2};
+use nalgebra::{Matrix2, Matrix3, Point2, Vector2};
 
 use crate::geometry::{GerberTransform, Matrix3Pos2Ext, Matrix3TransformExt};
+use crate::image_mesh::{MeshTile, MeshVertex};
 use crate::layer::GerberPrimitive;
 use crate::{
     ArcGerberPrimitive, CircleGerberPrimitive, LineGerberPrimitive, Matrix3ScalingExt, PolygonGerberPrimitive,
@@ -60,6 +61,9 @@ macro_rules! draw_bbox {
 #[derive(Debug, Clone)]
 pub struct RenderConfiguration {
     /// Gives each shape a unique color.
+    ///
+    /// This draws the individual shapes used to create the image, instead of the image itself. Areas that are cleared are
+    /// drawn in black.
     pub use_unique_shape_colors: bool,
     /// Draws the shape number in the center of the shape.
     pub use_shape_numbering: bool,
@@ -129,6 +133,60 @@ impl<'a> GerberRenderer<'a> {
 
     #[profiling::function]
     pub fn paint_layer(&self, painter: &egui::Painter, base_color: Color32) {
+        let RenderConfiguration {
+            use_unique_shape_colors,
+            use_shape_numbering,
+            use_vertex_numbering,
+            use_shape_bboxes,
+        } = *self.configuration;
+
+        if use_unique_shape_colors {
+            self.paint_primitives(painter, base_color, true);
+            return;
+        }
+
+        self.paint_image(painter, base_color);
+
+        if use_shape_numbering || use_vertex_numbering || use_shape_bboxes {
+            self.paint_primitives(painter, base_color, false);
+        }
+    }
+
+    /// Paint the final image.
+    ///
+    /// Areas that aren't filled are not painted, so whatever is behind the layer remains visible.
+    #[profiling::function]
+    fn paint_image(&self, painter: &egui::Painter, color: Color32) {
+        let feathering = painter
+            .ctx()
+            .tessellation_options(|options| match options.feathering {
+                true => options.feathering_size_in_pixels,
+                false => 0.0,
+            })
+            / painter.ctx().pixels_per_point();
+
+        let mesh_painter = MeshPainter::new(&self.transform_matrix, &self.view, feathering, color);
+        let clip_rect = painter.clip_rect();
+
+        painter.extend(
+            self.layer
+                .image()
+                .mesh()
+                .tiles
+                .iter()
+                .filter(|tile| {
+                    mesh_painter
+                        .screen_rect(tile)
+                        .intersects(clip_rect)
+                })
+                .map(|tile| Shape::Mesh(Arc::new(mesh_painter.build_mesh(tile)))),
+        );
+    }
+
+    /// Paint the individual primitives, for debugging.
+    ///
+    /// * `paint_fill` use false to only paint things like numbers and bounding boxes.
+    fn paint_primitives(&self, painter: &egui::Painter, base_color: Color32, paint_fill: bool) {
         for (index, primitive) in self
             .layer
             .primitives()
@@ -155,6 +213,7 @@ impl<'a> GerberRenderer<'a> {
                     &self.transform_matrix,
                     &self.transform_scaling,
                     color,
+                    paint_fill,
                     shape_number,
                     self.configuration,
                 ),
@@ -164,6 +223,7 @@ impl<'a> GerberRenderer<'a> {
                     &self.transform_matrix,
                     &self.transform_scaling,
                     color,
+                    paint_fill,
                     shape_number,
                     self.configuration,
                 ),
@@ -173,6 +233,7 @@ impl<'a> GerberRenderer<'a> {
                     &self.transform_matrix,
                     &self.transform_scaling,
                     color,
+                    paint_fill,
                     shape_number,
                     self.configuration,
                 ),
@@ -182,6 +243,7 @@ impl<'a> GerberRenderer<'a> {
                     &self.transform_matrix,
                     &self.transform_scaling,
                     color,
+                    paint_fill,
                     shape_number,
                     self.configuration,
                 ),
@@ -191,11 +253,125 @@ impl<'a> GerberRenderer<'a> {
                     &self.transform_matrix,
                     &self.transform_scaling,
                     color,
+                    paint_fill,
                     shape_number,
                     self.configuration,
                 ),
             }
         }
+    }
+}
+
+/// Converts tiles of the image to something which epaint can draw.
+struct MeshPainter {
+    /// Gerber coordinates to screen coordinates.
+    linear: Matrix2<f64>,
+    translation: Vector2<f64>,
+    /// Like `linear`, but without scaling.
+    normal_transform: Matrix2<f32>,
+    scale: f32,
+    /// The width of the area, in points, where the color fades from opaque to transparent. 0.0 = disabled.
+    feathering: f32,
+    color: Color32,
+}
+
+impl MeshPainter {
+    fn new(matrix: &Matrix3<f64>, view: &ViewState, feathering: f32, color: Color32) -> Self {
+        let view_scale = view.scale as f64;
+
+        // The Y axis of the screen is inverted
+        #[rustfmt::skip]
+        let linear = Matrix2::new(
+            matrix.m11, matrix.m12,
+            -matrix.m21, -matrix.m22,
+        ) * view_scale;
+        let translation = Vector2::new(
+            view.translation.x as f64 + matrix.m13 * view_scale,
+            view.translation.y as f64 - matrix.m23 * view_scale,
+        );
+
+        let scale = (linear.m11 * linear.m22 - linear.m12 * linear.m21)
+            .abs()
+            .sqrt();
+
+        Self {
+            linear,
+            translation,
+            normal_transform: (linear / scale).map(|value| value as f32),
+            scale: scale as f32,
+            feathering,
+            color,
+        }
+    }
+
+    fn to_screen(&self, position: Point2<f64>) -> Vector2<f64> {
+        self.linear * position.coords + self.translation
+    }
+
+    fn screen_rect(&self, tile: &MeshTile) -> Rect {
+        let points = tile
+            .bounding_box
+            .vertices()
+            .into_iter()
+            .map(|vertex| {
+                let position = self.to_screen(vertex);
+                Pos2::new(position.x as f32, position.y as f32)
+            })
+            .collect::<Vec<_>>();
+
+        Rect::from_points(&points).expand(self.feathering)
+    }
+
+    fn build_mesh(&self, tile: &MeshTile) -> Mesh {
+        let origin = self
+            .to_screen(tile.origin)
+            .map(|value| value as f32);
+        let linear = self.linear.map(|value| value as f32);
+
+        let vertices = tile
+            .vertices
+            .iter()
+            .map(|vertex| {
+                let (offset, opacity) = self.edge_offset_and_opacity(vertex);
+                let position = origin + linear * vertex.position + self.normal_transform * vertex.normal * offset;
+
+                Vertex {
+                    pos: Pos2::new(position.x, position.y),
+                    uv: egui::epaint::WHITE_UV,
+                    color: match opacity {
+                        1.0 => self.color,
+                        0.0 => Color32::TRANSPARENT,
+                        opacity => self.color.gamma_multiply(opacity),
+                    },
+                }
+            })
+            .collect();
+
+        Mesh {
+            vertices,
+            indices: tile.indices.clone(),
+            texture_id: egui::TextureId::default(),
+        }
+    }
+
+    /// Edges are smoothed by fading from opaque to transparent, half of which is inside of the filled area.
+    ///
+    /// When the area is thinner than that then the opaque parts meet in the middle and the opacity is reduced so that the
+    /// average brightness is the same as that of a thinner line.
+    fn edge_offset_and_opacity(&self, vertex: &MeshVertex) -> (f32, f32) {
+        let half = self.feathering / 2.0;
+        if vertex.is_outside {
+            return (half, 0.0);
+        }
+
+        let half_thickness = vertex.thickness * self.scale / 2.0;
+        let half_triangle_thickness = vertex.triangle_thickness * self.scale / 2.0;
+
+        let opacity = match half_triangle_thickness < half {
+            true => 2.0 * half_triangle_thickness / (half_triangle_thickness + half),
+            false => 1.0,
+        };
+        (-half_thickness.min(half), opacity)
     }
 }
 
@@ -207,6 +383,7 @@ trait Renderable {
         transform_matrix: &Matrix3<f64>,
         transform_scaling: &Vector2<f64>,
         color: Color32,
+        paint_fill: bool,
         shape_number: Option<usize>,
         configuration: &RenderConfiguration,
     );
@@ -221,6 +398,7 @@ impl Renderable for CircleGerberPrimitive {
         transform_matrix: &Matrix3<f64>,
         transform_scaling: &Vector2<f64>,
         color: Color32,
+        paint_fill: bool,
         shape_number: Option<usize>,
         configuration: &RenderConfiguration,
     ) {
@@ -239,8 +417,9 @@ impl Renderable for CircleGerberPrimitive {
         let diameter = *diameter * transform_scaling.x;
 
         let radius = (diameter as f32 / 2.0) * view.scale;
-        #[cfg(feature = "egui")]
-        painter.circle(center, radius, color, Stroke::NONE);
+        if paint_fill {
+            painter.circle(center, radius, color, Stroke::NONE);
+        }
 
         draw_bbox!(self, configuration, painter, color, view, transform_matrix);
         draw_shape_number(
@@ -262,6 +441,7 @@ impl Renderable for RectangleGerberPrimitive {
         transform_matrix: &Matrix3<f64>,
         transform_scaling: &Vector2<f64>,
         color: Color32,
+        paint_fill: bool,
         shape_number: Option<usize>,
         configuration: &RenderConfiguration,
     ) {
@@ -281,56 +461,58 @@ impl Renderable for RectangleGerberPrimitive {
         );
         let center = (view.translation + transform_matrix.transform_pos2(screen_center) * view.scale).to_pos2();
 
-        let is_axis_aligned = transform_matrix.is_axis_aligned();
+        if paint_fill {
+            let is_axis_aligned = transform_matrix.is_axis_aligned();
 
-        if is_axis_aligned {
-            // Fast-path: axis-aligned rectangle (mirroring allowed, since mirroring across axis doesn't affect axis-alignment)
-            // Determine if width/height should be swapped
-            let mut width = *width as f32;
-            let mut height = *height as f32;
+            if is_axis_aligned {
+                // Fast-path: axis-aligned rectangle (mirroring allowed, since mirroring across axis doesn't affect axis-alignment)
+                // Determine if width/height should be swapped
+                let mut width = *width as f32;
+                let mut height = *height as f32;
 
-            let should_swap = transform_matrix.is_90_or_270_rotation();
-            if should_swap {
-                std::mem::swap(&mut width, &mut height);
+                let should_swap = transform_matrix.is_90_or_270_rotation();
+                if should_swap {
+                    std::mem::swap(&mut width, &mut height);
+                }
+
+                width *= transform_scaling.x as f32;
+                height *= transform_scaling.y as f32;
+
+                let size = Vec2::new(width, height) * view.scale;
+
+                let top_left = center - size / 2.0; // Calculate top-left from center
+
+                painter.rect(
+                    Rect::from_min_size(top_left, size),
+                    0.0,
+                    color,
+                    Stroke::NONE,
+                    StrokeKind::Middle,
+                );
+            } else {
+                // Arbitrary rotation: draw as polygon
+                let hw = *width as f32 / 2.0;
+                let hh = *height as f32 / 2.0;
+
+                // Define corners in local space (centered)
+                let corners = [
+                    Pos2::new(-hw, -hh),
+                    Pos2::new(hw, -hh),
+                    Pos2::new(hw, hh),
+                    Pos2::new(-hw, hh),
+                ];
+
+                let screen_corners: Vec<Pos2> = corners
+                    .iter()
+                    .map(|corner| {
+                        (view.translation
+                            + transform_matrix.transform_pos2(screen_center + (*corner).to_vec2()) * view.scale)
+                            .to_pos2()
+                    })
+                    .collect();
+
+                painter.add(Shape::convex_polygon(screen_corners, color, Stroke::NONE));
             }
-
-            width *= transform_scaling.x as f32;
-            height *= transform_scaling.y as f32;
-
-            let size = Vec2::new(width, height) * view.scale;
-
-            let top_left = center - size / 2.0; // Calculate top-left from center
-
-            painter.rect(
-                Rect::from_min_size(top_left, size),
-                0.0,
-                color,
-                Stroke::NONE,
-                StrokeKind::Middle,
-            );
-        } else {
-            // Arbitrary rotation: draw as polygon
-            let hw = *width as f32 / 2.0;
-            let hh = *height as f32 / 2.0;
-
-            // Define corners in local space (centered)
-            let corners = [
-                Pos2::new(-hw, -hh),
-                Pos2::new(hw, -hh),
-                Pos2::new(hw, hh),
-                Pos2::new(-hw, hh),
-            ];
-
-            let screen_corners: Vec<Pos2> = corners
-                .iter()
-                .map(|corner| {
-                    (view.translation
-                        + transform_matrix.transform_pos2(screen_center + (*corner).to_vec2()) * view.scale)
-                        .to_pos2()
-                })
-                .collect();
-
-            painter.add(Shape::convex_polygon(screen_corners, color, Stroke::NONE));
         }
 
         draw_bbox!(self, configuration, painter, color, view, transform_matrix);
@@ -353,6 +535,7 @@ impl Renderable for LineGerberPrimitive {
         transform_matrix: &Matrix3<f64>,
         _transform_scaling: &Vector2<f64>,
         color: Color32,
+        paint_fill: bool,
         shape_number: Option<usize>,
         configuration: &RenderConfiguration,
     ) {
@@ -372,14 +555,16 @@ impl Renderable for LineGerberPrimitive {
         let transformed_end_position =
             (view.translation + transform_matrix.transform_pos2(end_position) * view.scale).to_pos2();
 
-        painter.line_segment(
-            [transformed_start_position, transformed_end_position],
-            Stroke::new((*width as f32) * view.scale, color),
-        );
-        // Draw circles at either end of the line.
-        let radius = (*width as f32 / 2.0) * view.scale;
-        painter.circle(transformed_start_position, radius, color, Stroke::NONE);
-        painter.circle(transformed_end_position, radius, color, Stroke::NONE);
+        if paint_fill {
+            painter.line_segment(
+                [transformed_start_position, transformed_end_position],
+                Stroke::new((*width as f32) * view.scale, color),
+            );
+            // Draw circles at either end of the line.
+            let radius = (*width as f32 / 2.0) * view.scale;
+            painter.circle(transformed_start_position, radius, color, Stroke::NONE);
+            painter.circle(transformed_end_position, radius, color, Stroke::NONE);
+        }
 
         draw_bbox!(self, configuration, painter, color, view, transform_matrix);
 
@@ -405,6 +590,7 @@ impl Renderable for ArcGerberPrimitive {
         transform_matrix: &Matrix3<f64>,
         _transform_scaling: &Vector2<f64>,
         color: Color32,
+        paint_fill: bool,
         shape_number: Option<usize>,
         configuration: &RenderConfiguration,
     ) {
@@ -432,16 +618,18 @@ impl Renderable for ArcGerberPrimitive {
 
         let center_point = points[steps / 2];
 
-        painter.add(Shape::Path(PathShape {
-            points,
-            closed: self.is_full_circle(),
-            fill: Color32::TRANSPARENT,
-            stroke: PathStroke {
-                width: *width as f32 * view.scale,
-                color: ColorMode::Solid(color),
-                kind: StrokeKind::Middle,
-            },
-        }));
+        if paint_fill {
+            painter.add(Shape::Path(PathShape {
+                points,
+                closed: self.is_full_circle(),
+                fill: Color32::TRANSPARENT,
+                stroke: PathStroke {
+                    width: *width as f32 * view.scale,
+                    color: ColorMode::Solid(color),
+                    kind: StrokeKind::Middle,
+                },
+            }));
+        }
 
         draw_bbox!(self, configuration, painter, color, view, transform_matrix);
 
@@ -466,6 +654,7 @@ impl Renderable for PolygonGerberPrimitive {
         transform_matrix: &Matrix3<f64>,
         _transform_scaling: &Vector2<f64>,
         color: Color32,
+        paint_fill: bool,
         shape_number: Option<usize>,
         configuration: &RenderConfiguration,
     ) {
@@ -478,7 +667,9 @@ impl Renderable for PolygonGerberPrimitive {
 
         let screen_center = Pos2::new(center.x as f32, -(center.y as f32));
 
-        if geometry.is_convex {
+        if !paint_fill {
+            // only the overlays are required
+        } else if geometry.is_convex {
             // Direct convex rendering
             let screen_vertices: Vec<Pos2> = geometry
                 .relative_vertices
@@ -581,4 +772,145 @@ fn draw_shape_number(
 enum ShapeNumberPosition {
     Transformed(Pos2),
     Untransformed(Pos2),
+}
+
+#[cfg(all(test, feature = "parser"))]
+mod image_tests {
+    use egui::epaint::{ClippedPrimitive, Primitive};
+    use egui::{Context, LayerId, RawInput};
+    use rstest::rstest;
+
+    use super::*;
+
+    const RING: &str =
+        "%FSLAX26Y26*%\n%MOMM*%\n%ADD10C,10*%\n%ADD11C,6*%\nD10*\nX0Y0D03*\n%LPC*%\nD11*\nX0Y0D03*\nM02*\n";
+    const COLOR: Color32 = Color32::RED;
+
+    fn build_layer(source: &str) -> GerberLayer {
+        let doc = gerber_parser::parse(std::io::BufReader::new(source.as_bytes())).unwrap();
+        GerberLayer::new(doc.into_commands())
+    }
+
+    fn view() -> ViewState {
+        ViewState {
+            translation: Vec2::new(200.0, 200.0),
+            scale: 20.0,
+            ..ViewState::default()
+        }
+    }
+
+    fn paint(renderer: &GerberRenderer) -> Vec<ClippedPrimitive> {
+        let context = Context::default();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(400.0))),
+            ..RawInput::default()
+        };
+        let mut output = context.run_ui(input, |ui| {
+            let painter = ui
+                .ctx()
+                .layer_painter(LayerId::background());
+            renderer.paint_layer(&painter, COLOR);
+        });
+        output.textures_delta.clear();
+        context.tessellate(output.shapes, 1.0)
+    }
+
+    /// Returns the color of the topmost triangle at the position, for triangles which have a single color.
+    fn color_at(primitives: &[ClippedPrimitive], position: Pos2) -> Option<Color32> {
+        let mut result = None;
+        for primitive in primitives {
+            let Primitive::Mesh(mesh) = &primitive.primitive else {
+                continue;
+            };
+
+            for triangle in mesh.indices.chunks_exact(3) {
+                let [a, b, c] = [triangle[0], triangle[1], triangle[2]].map(|index| mesh.vertices[index as usize]);
+                let side = |from: Pos2, to: Pos2| {
+                    let (edge, offset) = (to - from, position - from);
+                    edge.x * offset.y - edge.y * offset.x
+                };
+                let sides = [side(a.pos, b.pos), side(b.pos, c.pos), side(c.pos, a.pos)];
+                let is_inside = sides.iter().all(|side| *side > 0.0) || sides.iter().all(|side| *side < 0.0);
+                if is_inside && a.color == b.color && b.color == c.color {
+                    result = Some(a.color);
+                }
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn test_cleared_areas_are_not_painted() {
+        let layer = build_layer(RING);
+        let configuration = RenderConfiguration::default();
+        let renderer = GerberRenderer::new(&configuration, view(), &GerberTransform::default(), &layer);
+
+        let primitives = paint(&renderer);
+
+        let color_at = |x, y| color_at(&primitives, renderer.gerber_to_screen_coordinates(&Point2::new(x, y)));
+        assert_eq!(color_at(4.03, 0.02), Some(COLOR));
+        assert_eq!(color_at(-0.02, -4.03), Some(COLOR));
+        // not black, since that would hide other layers
+        assert_eq!(color_at(0.01, 0.02), None);
+        assert_eq!(color_at(5.5, 0.0), None);
+    }
+
+    #[test]
+    fn test_unique_colors_shows_cleared_areas_in_black() {
+        let layer = build_layer(RING);
+        let configuration = RenderConfiguration {
+            use_unique_shape_colors: true,
+            ..RenderConfiguration::default()
+        };
+        let renderer = GerberRenderer::new(&configuration, view(), &GerberTransform::default(), &layer);
+
+        let primitives = paint(&renderer);
+
+        let position = renderer.gerber_to_screen_coordinates(&Point2::new(0.01, 0.02));
+        assert_eq!(color_at(&primitives, position), Some(Color32::BLACK));
+    }
+
+    #[test]
+    fn test_tiles_outside_of_the_viewport_are_not_painted() {
+        let layer = build_layer(RING);
+        let configuration = RenderConfiguration::default();
+        let view = ViewState {
+            translation: Vec2::new(-500.0, 200.0),
+            ..view()
+        };
+        let renderer = GerberRenderer::new(&configuration, view, &GerberTransform::default(), &layer);
+
+        assert!(paint(&renderer).is_empty());
+    }
+
+    #[rstest]
+    #[case(0.0, [false, false], "")]
+    #[case(0.5, [false, false], "")]
+    #[case(0.5, [true, false], "")]
+    #[case(-2.0, [true, true], "%MIA1B0*%\n%SFA2B1*%\n")]
+    fn test_image_uses_the_same_coordinates_as_the_renderer(
+        #[case] rotation: f32,
+        #[case] mirroring: [bool; 2],
+        #[case] image_transform: &str,
+    ) {
+        let layer = build_layer(&RING.replace("%MOMM*%\n", &format!("%MOMM*%\n{image_transform}")));
+        let transform = GerberTransform {
+            rotation,
+            mirroring: mirroring.into(),
+            origin: Vector2::new(3.0, 4.0),
+            offset: Vector2::new(-1.0, 2.0),
+            scale: 1.5,
+        };
+        let configuration = RenderConfiguration::default();
+        let renderer = GerberRenderer::new(&configuration, view(), &transform, &layer);
+        let mesh_painter = MeshPainter::new(&renderer.transform_matrix, &renderer.view, 1.0, COLOR);
+
+        for point in [Point2::new(0.0, 0.0), Point2::new(5.0, 0.0), Point2::new(-3.0, 7.0)] {
+            let expected = renderer.gerber_to_screen_coordinates(&point);
+            let position = mesh_painter.to_screen(point);
+
+            assert!((position.x as f32 - expected.x).abs() < 0.01);
+            assert!((position.y as f32 - expected.y).abs() < 0.01);
+        }
+    }
 }

@@ -1,0 +1,23 @@
+G04 A ring, made using two circles*
+%FSLAX26Y26*%
+%MOMM*%
+%ADD10C,10*%
+%ADD11C,6*%
+
+G04 The outer circle, dark polarity*
+%LPD*%
+D10*
+X0Y0D03*
+
+G04 The inner circle, clear polarity*
+%LPC*%
+D11*
+X0Y0D03*
+
+G04 Objects that are drawn later are not affected by the clear circle*
+%LPD*%
+%ADD12C,0.5*%
+D12*
+X-6000000Y0D02*
+X6000000D01*
+M02*

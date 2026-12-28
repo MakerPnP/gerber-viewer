@@ -1,0 +1,39 @@
+G04 Based on the example in the gerber spec, 2024.05, 4.10.4.6 "Using Polarity to Create Holes"*
+%FSLAX36Y36*%
+%MOMM*%
+G01*
+G04 First object: big square - dark polarity*
+%LPD*%
+G75*
+G36*
+X25000000Y25000000D02*
+X175000000D01*
+Y175000000D01*
+X25000000D01*
+Y25000000D01*
+G37*
+G04 Second object: big circle - clear polarity*
+%LPC*%
+G36*
+X50000000Y100000000D02*
+G03*
+X50000000Y100000000I50000000J0D01*
+G37*
+G04 Third object: small square - dark polarity*
+%LPD*%
+G01*
+G36*
+X75000000Y75000000D02*
+X125000000D01*
+Y125000000D01*
+X75000000D01*
+Y75000000D01*
+G37*
+G04 Fourth object: small circle - clear polarity*
+%LPC*%
+G36*
+X115000000Y100000000D02*
+G03*
+X115000000Y100000000I25000000J0D01*
+G37*
+M02*

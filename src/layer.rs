@@ -1,7 +1,7 @@
 use std::ops::Add;
 use std::sync::Arc;
 
-use gerber_types::{Command, ExtendedCode, ImageRotation};
+use gerber_types::{Command, ExtendedCode, ImageRotation, Polarity};
 use log::{info, trace};
 use nalgebra::{Point2, Vector2};
 
@@ -103,6 +103,14 @@ impl GerberLayer {
     /// Bounds of the final [`image`](Self::image), things that have been cleared are not included.
     pub fn bounding_box(&self) -> &BoundingBox {
         &self.bounding_box
+    }
+
+    /// Do the work required to render the layer, which is otherwise done the first time that the layer is rendered.
+    ///
+    /// This can be used to avoid blocking the UI, since the layer can be created in another thread.
+    #[cfg(feature = "egui")]
+    pub fn prepare_for_rendering(&self) {
+        self.image.mesh();
     }
 
     /// The final image, with polarity taken into account.
@@ -265,18 +273,22 @@ impl GerberLayer {
         bbox
     }
 
-    /// The primitives are a simplified version of the objects, in particular they do not take the polarity into account.
+    /// The primitives are a simplified version of the objects, which are used for debugging.
+    ///
+    /// Clear objects use [`Exposure::CutOut`], but unlike the image, holes in macros are not transparent.
     ///
     /// * `curve_tolerance` in gerber units.
     fn build_primitives(objects: &[GraphicalObject], curve_tolerance: f64) -> Vec<GerberPrimitive> {
         let mut primitives = Vec::new();
 
         for GraphicalObject {
+            polarity,
             transform,
             shape,
-            ..
         } in objects
         {
+            let first_index = primitives.len();
+
             match shape {
                 ObjectShape::Flash(aperture) => primitives.extend(
                     aperture
@@ -304,12 +316,7 @@ impl GerberLayer {
                         exposure: Exposure::Add,
                     };
 
-                    if arc.is_full_circle() {
-                        primitives.push(GerberPrimitive::Arc(arc));
-                        continue;
-                    }
-
-                    // an arc needs a circle at each end
+                    // an arc needs a circle at each end, unless it's a full circle
                     let points = arc.generate_points();
                     let cap = |point: &Point2<f64>| {
                         GerberPrimitive::Circle(CircleGerberPrimitive {
@@ -321,12 +328,25 @@ impl GerberLayer {
                     let start_cap = cap(points.first().unwrap());
                     let end_cap = cap(points.last().unwrap());
 
-                    primitives.extend([start_cap, GerberPrimitive::Arc(arc), end_cap]);
+                    match arc.is_full_circle() {
+                        true => primitives.push(GerberPrimitive::Arc(arc)),
+                        false => primitives.extend([start_cap, GerberPrimitive::Arc(arc), end_cap]),
+                    }
                 }
                 ObjectShape::Region(contours) => primitives.extend(contours.iter().filter_map(|contour| {
                     let vertices = flatten_contour(&contour.transformed(transform), curve_tolerance);
                     GerberPrimitive::from_vertices(vertices)
                 })),
+            }
+
+            if *polarity == Polarity::Clear {
+                // holes in objects that clear do nothing.
+                let cleared: Vec<_> = primitives
+                    .drain(first_index..)
+                    .filter(|primitive| primitive.exposure() == Exposure::Add)
+                    .map(|primitive| primitive.with_exposure(Exposure::CutOut))
+                    .collect();
+                primitives.extend(cleared);
             }
         }
 
@@ -490,6 +510,17 @@ impl GerberPrimitive {
             GerberPrimitive::Arc(primitive) => primitive.exposure,
             GerberPrimitive::Polygon(primitive) => primitive.exposure,
         }
+    }
+
+    fn with_exposure(mut self, new_exposure: Exposure) -> Self {
+        match &mut self {
+            GerberPrimitive::Circle(primitive) => primitive.exposure = new_exposure,
+            GerberPrimitive::Rectangle(primitive) => primitive.exposure = new_exposure,
+            GerberPrimitive::Line(primitive) => primitive.exposure = new_exposure,
+            GerberPrimitive::Arc(primitive) => primitive.exposure = new_exposure,
+            GerberPrimitive::Polygon(primitive) => primitive.exposure = new_exposure,
+        }
+        self
     }
 
     pub fn transformed(&self, transform: &ObjectTransform) -> Self {

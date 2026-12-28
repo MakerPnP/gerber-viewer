@@ -2,6 +2,8 @@ mod color;
 mod expressions;
 mod geometry;
 mod image;
+#[cfg(feature = "egui")]
+mod image_mesh;
 mod interpreter;
 mod layer;
 mod macros;

@@ -58,8 +58,6 @@ depend on egui, so it can be used to draw or export the layer using other method
 
 The image supports dark/clear polarity (LP), exposure in macros, and holes in all standard apertures.
 
-Note: `GerberRenderer` doesn't use the image yet, so clear objects are still drawn as if they were dark.
-
 ## Status
 
 Renders many gerbers files, but not all gerber commands and features are supported yet, see below.  The MakerPnP project
@@ -91,7 +89,9 @@ The list of supported features will be improved as developer time permits, if yo
 | ✅         | Circular plotting (G02/G03)          | Currently only with circle aperture |
 | ✅         | Step-repeat blocks (SR)              |                                     |
 | ✅         | Block aperture (AB)                  | Including nesting                   |
-| ✅         | Mirroring/Rotation/Scaling (LM/LR/LS) |                                     |
+| ✅         | Mirroring/Rotation/Scaling (LM/LR/LS) |                                    |
+| ✅         | Polarity (LP)                        | Dark and clear                      |
+| ✅         | Exposure                             | Holes in macros are transparent     |
 
 ### Other UI/Rendering features
 
@@ -107,8 +107,6 @@ The list of supported features will be improved as developer time permits, if yo
 | Supported | Feature                              | Notes                                   |
 |-----------|--------------------------------------|-----------------------------------------|
 | ❌         | Thermal primitive                    |                                         |
-| ❌         | Exposure                             | Supported by the image, currently only additive in the renderer |
-| ❌         | Polarity (LP)                        | Supported by the image, not yet used by the renderer |
 
 ### Unsupported deprecated features
 
@@ -124,7 +122,10 @@ The list of supported features will be improved as developer time permits, if yo
 
 ### Other rendering limitations
 
-* All arcs are limited to 32 points for now.  This is fine for small arcs, but noticable on larger ones.
+* When unique shape colors are enabled, which is a debug mode, the individual shapes are drawn instead of the final image.
+  Areas that are cleared are drawn in black, and arcs are limited to 32 points.
+* The final image is triangulated the first time it's rendered, which can take a while for large files. Use
+  `GerberLayer::prepare_for_rendering` to avoid blocking the UI, e.g. by creating the layer in another thread.
 
 ## Cargo Features
 
