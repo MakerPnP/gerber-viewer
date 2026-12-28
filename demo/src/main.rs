@@ -183,7 +183,7 @@ impl GerberViewerInstance {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame_delta: f32) {
-        egui::Panel::bottom(ui.id().with("bottom_panel")).show(ui, |ui| {
+        egui::Panel::bottom(ui.scope_id().with("bottom_panel")).show(ui, |ui| {
             let message = self
                 .ui_state
                 .cursor_gerber_coords
