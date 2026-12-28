@@ -3,7 +3,7 @@ use std::hint::black_box;
 use criterion::{Criterion, criterion_group, criterion_main};
 use gerber_viewer::{GerberTransform, Matrix3Point2Ext};
 use nalgebra::{Point2, Vector2};
-use rand::Rng;
+use rand::RngExt;
 
 // Implement a basic Transform struct for testing
 pub struct TestTransform {

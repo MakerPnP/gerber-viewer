@@ -71,7 +71,7 @@ testing = []
 profile-renderables = []
 
 [dev-dependencies]
-rstest = "0.26.0"
+rstest = "0.29.0"
 env_logger = "0.11.8"
 gerber_viewer = { path = ".", features = ["testing"] }
 criterion = "0.8"
