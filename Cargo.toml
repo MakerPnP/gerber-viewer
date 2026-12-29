@@ -83,3 +83,12 @@ rand = "0.10.0"
 name = "transform_benchmark"
 harness = false
 
+[[bench]]
+name = "load_benchmark"
+harness = false
+required-features = ["parser", "types"]
+
+[[bench]]
+name = "first_frame_benchmark"
+harness = false
+required-features = ["egui", "parser", "types"]

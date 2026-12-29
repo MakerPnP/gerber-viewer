@@ -136,6 +136,21 @@ The list of supported features will be improved as developer time permits, if yo
 
 For the default features, see the [`Cargo.toml`](Cargo.toml)
 
+## Benchmarks
+
+* `load_benchmark` - Creating a `GerberLayer` from gerber commands, excluding parsing.
+* `first_frame_benchmark` - Drawing a layer for the first time using egui, excluding loading and the GPU.
+
+Save a baseline before making changes, then compare against it afterwards:
+
+```
+cargo bench --bench load_benchmark --bench first_frame_benchmark -- --save-baseline before
+cargo bench --bench load_benchmark --bench first_frame_benchmark -- --baseline before
+```
+
+To also use your own gerber files, set `GERBER_BENCH_FILES` to a list of files and/or directories containing `*.gbr` files,
+using the same separator as `PATH`. Append a filter, e.g. `copper_pour`, to only run some of the benchmarks.
+
 ## Background
 
 Uses `gerber-types` for specification of the gerber commands.
