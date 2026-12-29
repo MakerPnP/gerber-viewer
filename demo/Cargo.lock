@@ -1427,6 +1427,7 @@ dependencies = [
  "nalgebra",
  "profiling",
  "rand",
+ "rayon",
  "thiserror 2.0.27",
 ]
 

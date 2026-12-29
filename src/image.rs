@@ -139,16 +139,21 @@ impl GerberImage {
 
     #[cfg(feature = "egui")]
     pub(crate) fn mesh(&self) -> &ImageMesh {
-        self.mesh.get_or_init(|| {
-            let units_per_millimeter = match self.unit {
-                Unit::Millimeters => 1.0,
-                Unit::Inches => 1.0 / MILLIMETERS_PER_INCH,
-            };
-            Arc::new(ImageMesh::new(self, MeshOptions {
-                max_thickness: 1.0 * units_per_millimeter,
-                min_thickness: 0.005 * units_per_millimeter,
-            }))
-        })
+        if let Some(mesh) = self.mesh.get() {
+            return mesh;
+        }
+
+        let units_per_millimeter = match self.unit {
+            Unit::Millimeters => 1.0,
+            Unit::Inches => 1.0 / MILLIMETERS_PER_INCH,
+        };
+        // Must not be created inside `get_or_init`. While a rayon thread waits for its own work, it can start another task
+        // that needs this same mesh, which would then wait forever.  At worst, the mesh is created more than once.
+        let mesh = Arc::new(ImageMesh::new(self, MeshOptions {
+            max_thickness: 1.0 * units_per_millimeter,
+            min_thickness: 0.005 * units_per_millimeter,
+        }));
+        self.mesh.get_or_init(|| mesh)
     }
 
     pub(crate) fn is_blank(&self) -> bool {

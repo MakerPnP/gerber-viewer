@@ -7,6 +7,7 @@ use lyon::math::point;
 use lyon::path::{EndpointId, IdEvent};
 use lyon::tessellation::{BuffersBuilder, FillOptions, FillTessellator, FillVertex, VertexBuffers, VertexSource};
 use nalgebra::{Point2, Vector2};
+use rayon::prelude::*;
 
 use crate::GerberImage;
 use crate::geometry::BoundingBox;
@@ -18,6 +19,9 @@ const TRIANGLES_PER_TILE: usize = 4096;
 /// Lyon merges things that are closer to each other than fixed distances, which are suitable for pixels but are much too
 /// large for millimeters and inches.
 const TESSELLATION_SCALE: f64 = 10_000.0;
+
+/// Smaller pieces of work aren't worth handing over to another CPU core.
+const MIN_VERTICES_PER_TASK: usize = 256;
 
 /// Corners are extended by at most this much.
 const MAX_MITER: f64 = 2.0;
@@ -341,30 +345,33 @@ fn calculate_thickness(image: &GerberImage, vertices: &mut [ContourVertex], opti
     }
     let grid = EdgeGrid::new(image, options.max_thickness / 4.0);
 
-    for vertex in vertices {
-        let position = vertex.position;
-        let inward = -vertex.normal / vertex.normal.x.hypot(vertex.normal.y);
-        let (circle_position, circle_direction) = ([position.x, position.y], [inward.x, inward.y]);
-        let mut radius = options.max_thickness / 2.0;
+    vertices
+        .par_iter_mut()
+        .with_min_len(MIN_VERTICES_PER_TASK)
+        .for_each(|vertex| {
+            let position = vertex.position;
+            let inward = -vertex.normal / vertex.normal.x.hypot(vertex.normal.y);
+            let (circle_position, circle_direction) = ([position.x, position.y], [inward.x, inward.y]);
+            let mut radius = options.max_thickness / 2.0;
 
-        // Edges that are further away than the diameter can't touch the circle.
-        for distance in 0.. {
-            if (distance as f64 - 1.0) * grid.cell_size > radius * 2.0 {
-                break;
-            }
-            grid.for_each_edge_at(position, distance, |edge| {
-                if let Some(edge_radius) =
-                    touching_circle_radius(circle_position, circle_direction, edge, options.min_thickness)
-                {
-                    radius = radius.min(edge_radius);
+            // Edges that are further away than the diameter can't touch the circle.
+            for distance in 0.. {
+                if (distance as f64 - 1.0) * grid.cell_size > radius * 2.0 {
+                    break;
                 }
-            });
-        }
+                grid.for_each_edge_at(position, distance, |edge| {
+                    if let Some(edge_radius) =
+                        touching_circle_radius(circle_position, circle_direction, edge, options.min_thickness)
+                    {
+                        radius = radius.min(edge_radius);
+                    }
+                });
+            }
 
-        if radius * 2.0 < options.max_thickness {
-            vertex.thickness = radius * 2.0;
-        }
-    }
+            if radius * 2.0 < options.max_thickness {
+                vertex.thickness = radius * 2.0;
+            }
+        });
 }
 
 /// Radius of the circle that touches both the position, with its center in the direction of `inward`, and the edge.
@@ -499,6 +506,11 @@ fn build_tiles(bounding_box: &BoundingBox, vertices: &[ContourVertex], triangles
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "parser")]
+    use std::sync::{Arc, mpsc};
+    #[cfg(feature = "parser")]
+    use std::time::{Duration, Instant};
+
     use rstest::rstest;
 
     use super::*;
@@ -613,6 +625,49 @@ mod tests {
                 vertex.thickness,
                 expected
             );
+        }
+    }
+
+    /// While a rayon thread waits for its own work it can start other tasks, which can be for the same layer.
+    #[cfg(feature = "parser")]
+    #[test]
+    fn test_prepare_the_same_layer_in_multiple_tasks() {
+        const TASKS: usize = 4;
+
+        let flashes = (0..200)
+            .map(|index| format!("X{}Y{}D03*\n", index % 50 * 1_000_000, index / 50 * 1_000_000))
+            .collect::<String>();
+        let layer = parse(&format!("%FSLAX26Y26*%\n%MOMM*%\n%ADD10C,0.5*%\nD10*\n{flashes}M02*\n"));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+
+        let started = Instant::now();
+        pool.install(|| layer.clone().prepare_for_rendering());
+        let duration = started.elapsed();
+
+        for _ in 0..50 {
+            // The clone hasn't been prepared.
+            let layer = Arc::new(layer.clone());
+            let (sender, receiver) = mpsc::channel();
+
+            for index in 0..TASKS {
+                let (layer, sender) = (layer.clone(), sender.clone());
+                pool.spawn(move || {
+                    layer.prepare_for_rendering();
+                    sender.send(()).unwrap();
+                });
+                if index == 0 {
+                    // The other tasks have to arrive when all the threads are busy with the first one.
+                    std::thread::sleep(duration / 2);
+                }
+            }
+            for _ in 0..TASKS {
+                receiver
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("should not deadlock");
+            }
         }
     }
 

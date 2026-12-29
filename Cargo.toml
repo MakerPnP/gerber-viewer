@@ -22,6 +22,7 @@ edition = "2024"
 [dependencies]
 # Rendering (optional, see README.md)
 egui = { version = "0.37.0", optional = true }
+rayon = { version = "1.12", optional = true }
 
 # Gerber files
 gerber-types = "0.7.0"
@@ -57,7 +58,7 @@ serde = { version = "1.0.219", optional = true, features = ["derive"] }
 default = ["types", "parser", "egui"]
 
 # add egui rendering API
-egui = ["dep:egui"]
+egui = ["dep:egui", "dep:rayon"]
 
 # just adds a re-export of gerber-parser.
 parser = ["dep:gerber_parser"]
