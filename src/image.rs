@@ -7,6 +7,7 @@
 //! complete, so rounding errors do not accumulate as objects are combined.
 
 use std::collections::HashMap;
+use std::f64::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
 
 use gerber_types::{Polarity, Unit};
@@ -21,7 +22,9 @@ use crate::geometry::{BoundingBox, flatten_arc_interior, flatten_circle, flatten
 #[cfg(feature = "egui")]
 use crate::image_mesh::{ImageMesh, MeshOptions};
 use crate::layer::{GerberPrimitive, WithBoundingBox};
-use crate::objects::{ArcStroke, DrawStroke, FlashAperture, GraphicalObject, ObjectShape, ObjectTransform};
+use crate::objects::{
+    ArcStroke, ContourSegment, DrawStroke, FlashAperture, GraphicalObject, ObjectShape, ObjectTransform,
+};
 use crate::types::Exposure;
 
 const MILLIMETERS_PER_INCH: f64 = 25.4;
@@ -185,8 +188,9 @@ impl GerberImage {
             .filter(|extent| extent.is_finite())
             .fold(0.0, f64::max);
 
+        let grid = Grid::new(unit, extent);
         let mut tracer = ObjectTracer {
-            grid: Grid::new(unit, extent),
+            grid,
             tolerance: options.curve_tolerance_in(unit),
             flashes: HashMap::new(),
         };
@@ -194,17 +198,25 @@ impl GerberImage {
         let mut film = Film::default();
         let mut is_blank = true;
 
-        for (object, extent) in objects.iter().zip(extents) {
-            if !extent.is_finite() {
-                warn!("Ignoring object with invalid coordinates. object: {:?}", object);
-                continue;
-            }
-            let contours = tracer.trace(object);
+        let objects: Vec<&GraphicalObject> = objects
+            .iter()
+            .zip(extents)
+            .filter_map(|(object, extent)| {
+                if !extent.is_finite() {
+                    warn!("Ignoring object with invalid coordinates. object: {:?}", object);
+                    return None;
+                }
+                Some(object)
+            })
+            .collect();
+
+        for connected in objects.chunk_by(|a, b| is_connected(a, b, &grid)) {
+            let contours = tracer.trace(connected);
             is_blank &= contours.is_empty();
-            film.expose(object.polarity, contours);
+            film.expose(connected[0].polarity, contours);
         }
 
-        Self::from_film(film, &tracer.grid, is_blank, unit)
+        Self::from_film(film, &grid, is_blank, unit)
     }
 
     fn from_film(film: Film, grid: &Grid, is_blank: bool, #[allow(unused)] unit: Unit) -> Self {
@@ -277,7 +289,7 @@ fn is_inside_contour(contour: &[Point2<f64>], point: Point2<f64>) -> bool {
 type GridPoint = IntPoint<i32>;
 type GridContour = Vec<GridPoint>;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 struct Grid {
     scale: f64,
 }
@@ -311,46 +323,57 @@ impl Grid {
         )
     }
 
-    fn to_point(&self, point: GridPoint) -> Point2<f64> {
+    fn to_point(self, point: GridPoint) -> Point2<f64> {
         Point2::new(point.x as f64 / self.scale, point.y as f64 / self.scale)
     }
 }
 
-/// The maximum distance on either axis from 0,0, may be over-estimated.
+/// The maximum distance from 0,0, may be slightly over-estimated. Not finite if any of the coordinates aren't.
 fn object_extent(object: &GraphicalObject) -> f64 {
-    fn point_extent(point: Point2<f64>) -> f64 {
-        // unlike `f64::max`, this propagates NaN
-        point.x.abs() + point.y.abs()
+    fn distance(point: Point2<f64>) -> f64 {
+        point.x.hypot(point.y)
+    }
+    fn largest(distances: impl IntoIterator<Item = f64>) -> f64 {
+        // `f64::max` ignores NaN
+        distances
+            .into_iter()
+            .fold(0.0, |largest, distance| match distance.is_finite() {
+                true => distance.max(largest),
+                false => f64::INFINITY,
+            })
     }
 
     let shape_extent = match &object.shape {
-        ObjectShape::Flash(aperture) => aperture
-            .primitives
-            .iter()
-            .map(|primitive| {
-                let bounding_box = primitive.bounding_box();
-                point_extent(bounding_box.min) + point_extent(bounding_box.max)
-            })
-            .fold(0.0, |a, b| if a > b { a } else { b }),
-        ObjectShape::Draw(draw) => point_extent(draw.start) + point_extent(draw.end) + draw.width,
-        ObjectShape::Arc(stroke) => point_extent(stroke.arc.center) + stroke.arc.radius + stroke.width,
-        ObjectShape::Region(contours) => {
-            contours
-            .iter()
-            .flat_map(|contour| {
-                contour
-                    .segments
-                    .iter()
-                    .map(|segment| point_extent(segment.end()))
-                    .chain([point_extent(contour.start)])
-            })
-            .fold(0.0, |a, b| if a > b { a } else { b })
-            // an arc can go beyond its end points
-            * 4.0
-        }
+        ObjectShape::Flash(aperture) => largest(
+            aperture
+                .primitives
+                .iter()
+                .flat_map(|primitive| {
+                    primitive
+                        .bounding_box()
+                        .vertices()
+                        .into_iter()
+                        .map(distance)
+                }),
+        ),
+        ObjectShape::Draw(draw) => largest([draw.start, draw.end].map(distance)) + draw.width,
+        ObjectShape::Arc(stroke) => distance(stroke.arc.center) + stroke.arc.radius + stroke.width,
+        ObjectShape::Region(contours) => largest(contours.iter().flat_map(|contour| {
+            contour
+                .segments
+                .iter()
+                .map(|segment| match segment {
+                    ContourSegment::Arc {
+                        arc,
+                        end,
+                    } => largest([distance(arc.center) + arc.radius, distance(*end)]),
+                    _ => distance(segment.end()),
+                })
+                .chain([distance(contour.start)])
+        })),
     };
 
-    point_extent(Point2::from(*object.transform.translation())) + shape_extent * object.transform.scale()
+    distance(Point2::from(*object.transform.translation())) + shape_extent * object.transform.scale()
 }
 
 /// The photo-sensitive material.
@@ -365,7 +388,7 @@ struct Film {
 }
 
 impl Film {
-    /// Contours *must* have a winding number of 1 for their filled area, and 0 elsewhere.
+    /// Contours *must* have a winding number of at least 1 for their filled area, and 0 elsewhere.
     fn expose(&mut self, polarity: Polarity, contours: impl IntoIterator<Item = GridContour>) {
         match polarity {
             Polarity::Dark => {
@@ -409,8 +432,61 @@ impl Film {
 
     fn develop(mut self) -> Vec<Vec<GridContour>> {
         self.apply();
+
+        for contours in &mut self.shapes {
+            let mut is_outer = true;
+            contours.retain(|contour| std::mem::take(&mut is_outer) || !is_rounding_error(contour));
+        }
         self.shapes
     }
+}
+
+fn add(a: GridPoint, b: GridPoint) -> GridPoint {
+    GridPoint::new(a.x + b.x, a.y + b.y)
+}
+
+fn subtract(a: GridPoint, b: GridPoint) -> GridPoint {
+    GridPoint::new(a.x - b.x, a.y - b.y)
+}
+
+/// Part of a path that's drawn using a circle.
+struct PathSegment {
+    start: GridPoint,
+    end: GridPoint,
+    /// From the path to its right side, when looking from the start to the end.
+    right: GridPoint,
+    right_angle: f64,
+}
+
+impl PathSegment {
+    /// The start and end must be different.
+    fn new(start: GridPoint, end: GridPoint, radius: f64, grid: &Grid) -> Self {
+        let direction = Vector2::new(end.x as f64 - start.x as f64, end.y as f64 - start.y as f64);
+        let right = Vector2::new(direction.y, -direction.x) * (radius / direction.x.hypot(direction.y));
+
+        Self {
+            start,
+            end,
+            right: grid.snap(Point2::from(right)),
+            right_angle: direction.y.atan2(direction.x) - FRAC_PI_2,
+        }
+    }
+
+    /// The change in direction, in the range -PI..PI, positive when turning left.
+    fn turn(&self, next: &Self) -> f64 {
+        (next.right_angle - self.right_angle + PI).rem_euclid(2.0 * PI) - PI
+    }
+}
+
+/// Returns true if `b` continues where `a` ended, using the same pen.
+fn is_connected(a: &GraphicalObject, b: &GraphicalObject, grid: &Grid) -> bool {
+    let (ObjectShape::Draw(draw_a), ObjectShape::Draw(draw_b)) = (&a.shape, &b.shape) else {
+        return false;
+    };
+    let draw_a = draw_a.transformed(&a.transform);
+    let draw_b = draw_b.transformed(&b.transform);
+
+    a.polarity == b.polarity && draw_a.width == draw_b.width && grid.snap(draw_a.end) == grid.snap(draw_b.start)
 }
 
 /// Converts objects into contours, which are suitable for [`Film::expose`].
@@ -422,7 +498,9 @@ struct ObjectTracer {
 }
 
 impl ObjectTracer {
-    fn trace(&mut self, object: &GraphicalObject) -> Vec<GridContour> {
+    /// Either a single object, or multiple that are connected, see [`is_connected`].
+    fn trace(&mut self, connected: &[&GraphicalObject]) -> Vec<GridContour> {
+        let object = connected[0];
         let transform = &object.transform;
 
         match &object.shape {
@@ -441,10 +519,17 @@ impl ObjectTracer {
                     })
                     .collect()
             }
-            ObjectShape::Draw(draw) => self
-                .trace_draw(&draw.transformed(transform))
-                .into_iter()
-                .collect(),
+            ObjectShape::Draw(_) => {
+                let draws = connected
+                    .iter()
+                    .filter_map(|object| match &object.shape {
+                        ObjectShape::Draw(draw) => Some(draw.transformed(&object.transform)),
+                        _ => None,
+                    });
+                self.trace_draws(draws)
+                    .into_iter()
+                    .collect()
+            }
             ObjectShape::Arc(arc) => self.trace_arc(&arc.transformed(transform)),
             ObjectShape::Region(contours) => contours
                 .iter()
@@ -506,11 +591,11 @@ impl ObjectTracer {
                 self.trace_outline(vec![min, Point2::new(max.x, min.y), max, Point2::new(min.x, max.y)])
             }
             GerberPrimitive::Line(line) => self
-                .trace_draw(&DrawStroke {
+                .trace_draws([DrawStroke {
                     start: line.start,
                     end: line.end,
                     width: line.width,
-                })
+                }])
                 .into_iter()
                 .collect(),
             // The only arcs used by apertures are rings
@@ -560,33 +645,75 @@ impl ObjectTracer {
         outer.into_iter().chain(inner).collect()
     }
 
-    fn trace_draw(&self, draw: &DrawStroke) -> Option<GridContour> {
-        use std::f64::consts::{FRAC_PI_2, PI};
-
-        let radius = draw.width / 2.0;
+    /// Each draw must start where the previous one ended, and have the same width.
+    ///
+    /// Creating a single outline, instead of one for each draw, results in far fewer edges to combine: files can contain
+    /// curves, and copper pours, that consist of many thousands of tiny draws.
+    fn trace_draws(&self, draws: impl IntoIterator<Item = DrawStroke>) -> Option<GridContour> {
+        let mut draws = draws.into_iter();
+        let first = draws.next()?;
+        let radius = first.width / 2.0;
         if radius <= 0.0 {
             return None;
         }
-        if self.grid.snap(draw.start) == self.grid.snap(draw.end) {
-            return self.trace_circle(draw.start, radius);
+
+        let mut path = vec![self.grid.snap(first.start), self.grid.snap(first.end)];
+        path.extend(draws.map(|draw| self.grid.snap(draw.end)));
+        path.dedup();
+
+        if let [point] = path[..] {
+            return self.trace_circle(self.grid.to_point(point), radius);
         }
 
-        let direction = draw.end - draw.start;
-        let right_angle = direction.y.atan2(direction.x) - FRAC_PI_2;
-        let right = Vector2::new(direction.y, -direction.x) * (radius / direction.x.hypot(direction.y));
+        let segments: Vec<PathSegment> = path
+            .windows(2)
+            .map(|points| PathSegment::new(points[0], points[1], radius, &self.grid))
+            .collect();
 
-        let end_cap = [right]
-            .into_iter()
-            .chain(flatten_arc_interior(radius, right_angle, PI, self.tolerance))
-            .chain([-right])
-            .map(self.offset_from(draw.end));
-        let start_cap = [-right]
-            .into_iter()
-            .chain(flatten_arc_interior(radius, right_angle + PI, PI, self.tolerance))
-            .chain([right])
-            .map(self.offset_from(draw.start));
+        Some(self.trace_segments(&segments, radius))
+    }
 
-        counter_clockwise(end_cap.chain(start_cap).collect())
+    /// The outline goes along the right side of the path, around its end, back along the other side and around its start.
+    ///
+    /// It takes a shortcut on the inside of each corner, where it crosses itself. This only ever increases the winding number
+    /// of areas that are filled, so it doesn't cause holes, even if the path crosses itself, reverses, or has segments that
+    /// are shorter than the radius.
+    fn trace_segments(&self, segments: &[PathSegment], radius: f64) -> GridContour {
+        let around = |center: GridPoint, start_angle: f64, sweep_angle: f64| {
+            let vertices = match sweep_angle > 0.0 {
+                true => flatten_arc_interior(radius, start_angle, sweep_angle, self.tolerance),
+                false => vec![],
+            };
+            vertices
+                .into_iter()
+                .map(move |vertex| add(center, self.grid.snap(Point2::from(vertex))))
+        };
+
+        let mut contour = GridContour::new();
+
+        for (index, segment) in segments.iter().enumerate() {
+            contour.push(add(segment.start, segment.right));
+            contour.push(add(segment.end, segment.right));
+
+            let sweep_angle = match segments.get(index + 1) {
+                Some(next) => segment.turn(next),
+                None => PI,
+            };
+            contour.extend(around(segment.end, segment.right_angle, sweep_angle));
+        }
+
+        for (index, segment) in segments.iter().enumerate().rev() {
+            contour.push(subtract(segment.end, segment.right));
+            contour.push(subtract(segment.start, segment.right));
+
+            let sweep_angle = match index {
+                0 => PI,
+                _ => -segments[index - 1].turn(segment),
+            };
+            contour.extend(around(segment.start, segment.right_angle + PI, sweep_angle));
+        }
+
+        contour
     }
 
     fn trace_arc(&self, stroke: &ArcStroke) -> Vec<GridContour> {
@@ -663,6 +790,25 @@ impl ObjectTracer {
     }
 }
 
+/// The positions where edges cross are rounded to the grid, which can result in holes that are narrower than the grid.
+fn is_rounding_error(hole: &GridContour) -> bool {
+    const MIN_WIDTH: f64 = 2.0;
+
+    let Some(mut previous) = hole.last() else {
+        return true;
+    };
+    let mut double_area = 0_i128;
+    let mut perimeter = 0.0;
+
+    for vertex in hole {
+        double_area += (previous.x as i64 * vertex.y as i64 - vertex.x as i64 * previous.y as i64) as i128;
+        perimeter += (vertex.x as f64 - previous.x as f64).hypot(vertex.y as f64 - previous.y as f64);
+        previous = vertex;
+    }
+
+    (double_area.abs() as f64) < MIN_WIDTH * perimeter
+}
+
 /// Returns `None` if the contour doesn't have an area.
 fn counter_clockwise(mut contour: GridContour) -> Option<GridContour> {
     let mut previous = contour.last()?;
@@ -680,6 +826,175 @@ fn counter_clockwise(mut contour: GridContour) -> Option<GridContour> {
         contour.reverse();
     }
     Some(contour)
+}
+
+#[cfg(test)]
+mod path_tests {
+    use rand::rngs::SmallRng;
+    use rand::{RngExt, SeedableRng};
+    use rstest::rstest;
+
+    use super::*;
+
+    fn tracer() -> ObjectTracer {
+        ObjectTracer {
+            grid: Grid::new(Unit::Millimeters, 100.0),
+            tolerance: 0.001,
+            flashes: HashMap::new(),
+        }
+    }
+
+    fn area(shapes: &[Vec<GridContour>], grid: &Grid) -> f64 {
+        shapes
+            .iter()
+            .flatten()
+            .map(|contour| {
+                let contour: Vec<_> = contour
+                    .iter()
+                    .map(|point| grid.to_point(*point))
+                    .collect();
+                signed_area(&contour)
+            })
+            .sum()
+    }
+
+    /// A path must cover the same area as its individual segments do.
+    fn assert_matches_segments(points: &[(f64, f64)], width: f64) {
+        let tracer = tracer();
+        let draws: Vec<_> = points
+            .windows(2)
+            .map(|points| DrawStroke {
+                start: Point2::new(points[0].0, points[0].1),
+                end: Point2::new(points[1].0, points[1].1),
+                width,
+            })
+            .collect();
+
+        let develop = |contours: Vec<GridContour>| {
+            let mut film = Film::default();
+            film.expose(Polarity::Dark, contours);
+            film.develop()
+        };
+        let joined = develop(
+            tracer
+                .trace_draws(draws.iter().copied())
+                .into_iter()
+                .collect(),
+        );
+        let separate = develop(
+            draws
+                .iter()
+                .filter_map(|draw| tracer.trace_draws([*draw]))
+                .collect(),
+        );
+
+        let mut overlay = Overlay::<i32>::new(0);
+        overlay.add_source(&joined, ShapeType::Subject);
+        overlay.add_source(&separate, ShapeType::Clip);
+        let difference = overlay.overlay(OverlayRule::Xor, FillRule::NonZero);
+
+        // Due to rounding, and circles being approximated. Equivalent to the outline being off by a few nanometers.
+        let length: f64 = draws
+            .iter()
+            .map(|draw| {
+                (draw.end - draw.start)
+                    .x
+                    .hypot((draw.end - draw.start).y)
+                    + width
+            })
+            .sum();
+        let tolerance = length * 5e-6;
+        let difference = area(&difference, &tracer.grid);
+        assert!(
+            difference <= tolerance,
+            "difference: {}, tolerance: {}, points: {:?}",
+            difference,
+            tolerance,
+            points
+        );
+
+        let hole_count = |shapes: &[Vec<GridContour>]| {
+            shapes
+                .iter()
+                .map(|contours| contours.len() - 1)
+                .sum::<usize>()
+        };
+        assert_eq!(hole_count(&joined), hole_count(&separate), "points: {:?}", points);
+    }
+
+    #[rstest]
+    #[case::straight(&[(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)])]
+    #[case::left(&[(0.0, 0.0), (2.0, 0.0), (2.0, 2.0)])]
+    #[case::right(&[(0.0, 0.0), (2.0, 0.0), (2.0, -2.0)])]
+    #[case::sharp(&[(0.0, 0.0), (2.0, 0.0), (0.0, 0.1)])]
+    #[case::reversed(&[(0.0, 0.0), (2.0, 0.0), (1.0, 0.0)])]
+    #[case::reversed_diagonal(&[(0.0, 0.0), (2.0, 1.7), (0.0, 0.0)])]
+    #[case::square(&[(0.0, 0.0), (3.0, 0.0), (3.0, 3.0), (0.0, 3.0), (0.0, 0.0)])]
+    #[case::crossing(&[(0.0, 0.0), (3.0, 0.0), (3.0, 3.0), (1.0, 3.0), (1.0, -3.0)])]
+    #[case::loop_smaller_than_width(&[(0.0, 0.0), (0.2, 0.0), (0.2, 0.2), (0.0, 0.2), (0.0, 0.0)])]
+    #[case::segments_shorter_than_width(&[(0.0, 0.0), (0.1, 0.0), (0.1, 0.1), (0.2, 0.1), (0.2, -2.0)])]
+    #[case::repeated_points(&[(0.0, 0.0), (0.0, 0.0), (1.0, 0.0), (1.0, 0.0), (1.0, 1.0)])]
+    #[case::dot(&[(1.0, 1.0), (1.0, 1.0), (1.0, 1.0)])]
+    fn test_path_matches_segments(#[case] points: &[(f64, f64)]) {
+        assert_matches_segments(points, 1.0);
+    }
+
+    /// i.e. how files that do not use arcs draw curves
+    #[rstest]
+    #[case::clearance(0.6, 0.1, 0.2)]
+    #[case::tight(0.15, 0.02, 0.25)]
+    #[case::tiny_segments(1.0, 0.013, 0.4)]
+    fn test_curves_match_segments(#[case] radius: f64, #[case] segment_length: f64, #[case] width: f64) {
+        let segment_count = (2.0 * PI * radius / segment_length).ceil();
+
+        for start_angle in 0..20 {
+            let points: Vec<_> = (0..=segment_count as usize)
+                .map(|index| {
+                    let angle = start_angle as f64 + 2.0 * PI * index as f64 / segment_count;
+                    (radius * angle.cos(), radius * angle.sin())
+                })
+                .collect();
+            assert_matches_segments(&points, width);
+        }
+    }
+
+    #[rstest]
+    #[case::short_segments(0.05)]
+    #[case::medium_segments(0.3)]
+    #[case::long_segments(1.5)]
+    fn test_random_curves_match_segments(#[case] max_segment_length: f64) {
+        let mut rng = SmallRng::seed_from_u64(1);
+
+        for _ in 0..50 {
+            let max_turn = rng.random_range(0.01..1.0);
+            let (mut x, mut y, mut direction) = (0.0_f64, 0.0_f64, 0.0_f64);
+            let points: Vec<_> = (0..60)
+                .map(|_| {
+                    direction += rng.random_range(-max_turn..max_turn);
+                    let length = rng.random_range(0.01..max_segment_length);
+                    x += direction.cos() * length;
+                    y += direction.sin() * length;
+                    (x, y)
+                })
+                .collect();
+            assert_matches_segments(&points, rng.random_range(0.05..1.0));
+        }
+    }
+
+    #[rstest]
+    #[case::short_segments(0.3)]
+    #[case::medium_segments(2.0)]
+    #[case::long_segments(20.0)]
+    fn test_random_paths_match_segments(#[case] size: f64) {
+        let mut rng = SmallRng::seed_from_u64(1);
+
+        for _ in 0..50 {
+            let points: Vec<_> = (0..30)
+                .map(|_| (rng.random_range(0.0..size), rng.random_range(0.0..size)))
+                .collect();
+            assert_matches_segments(&points, 1.0);
+        }
+    }
 }
 
 /// Compares the image with the painter's algorithm: the last object which covers a point determines if it's dark or clear.
