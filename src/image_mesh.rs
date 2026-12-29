@@ -344,6 +344,7 @@ fn calculate_thickness(image: &GerberImage, vertices: &mut [ContourVertex], opti
     for vertex in vertices {
         let position = vertex.position;
         let inward = -vertex.normal / vertex.normal.x.hypot(vertex.normal.y);
+        let (circle_position, circle_direction) = ([position.x, position.y], [inward.x, inward.y]);
         let mut radius = options.max_thickness / 2.0;
 
         // Edges that are further away than the diameter can't touch the circle.
@@ -352,7 +353,9 @@ fn calculate_thickness(image: &GerberImage, vertices: &mut [ContourVertex], opti
                 break;
             }
             grid.for_each_edge_at(position, distance, |edge| {
-                if let Some(edge_radius) = touching_circle_radius(position, inward, edge, options.min_thickness) {
+                if let Some(edge_radius) =
+                    touching_circle_radius(circle_position, circle_direction, edge, options.min_thickness)
+                {
                     radius = radius.min(edge_radius);
                 }
             });
@@ -364,23 +367,26 @@ fn calculate_thickness(image: &GerberImage, vertices: &mut [ContourVertex], opti
     }
 }
 
-/// Radius of the circle that touches both `position`, with its center in the direction of `inward`, and the edge.
+/// Radius of the circle that touches both the position, with its center in the direction of `inward`, and the edge.
+///
+/// This is called for millions of edges per layer. `nalgebra` is avoided on purpose, since it's around 8 times slower than
+/// plain arithmetic in debug builds.
 fn touching_circle_radius(
-    position: Point2<f64>,
-    inward: Vector2<f64>,
+    [x, y]: [f64; 2],
+    [inward_x, inward_y]: [f64; 2],
     [a, b]: &[Point2<f64>; 2],
     min_thickness: f64,
 ) -> Option<f64> {
+    let (a_x, a_y, b_x, b_y) = (a.x, a.y, b.x, b.y);
     let mut radius = f64::INFINITY;
 
-    for end in [a, b] {
-        let offset = end - position;
-        let distance_squared = offset.dot(&offset);
+    for (offset_x, offset_y) in [(a_x - x, a_y - y), (b_x - x, b_y - y)] {
+        let distance_squared = offset_x * offset_x + offset_y * offset_y;
         if distance_squared < min_thickness * min_thickness {
             // connected to the vertex, or close enough to be considered as such.
             return None;
         }
-        let projection = offset.dot(&inward);
+        let projection = offset_x * inward_x + offset_y * inward_y;
         if projection > 0.0 {
             radius = radius.min(distance_squared / (2.0 * projection));
         }
@@ -390,15 +396,16 @@ fn touching_circle_radius(
     //
     // This only matters for long edges. Short edges are usually part of a flattened curve, only their ends are on the curve so
     // using anything between the ends would under-estimate the radius.
-    let edge = b - a;
-    let length = edge.x.hypot(edge.y);
-    let edge_inward = Vector2::new(-edge.y, edge.x) / length;
-    let distance = (position - a).dot(&edge_inward);
-    let denominator = 1.0 - inward.dot(&edge_inward);
+    let (edge_x, edge_y) = (b_x - a_x, b_y - a_y);
+    let length = edge_x.hypot(edge_y);
+    let (edge_inward_x, edge_inward_y) = (-edge_y / length, edge_x / length);
+    let distance = (x - a_x) * edge_inward_x + (y - a_y) * edge_inward_y;
+    let denominator = 1.0 - (inward_x * edge_inward_x + inward_y * edge_inward_y);
 
     if distance > 0.0 && denominator > 1e-12 {
         let candidate = distance / denominator;
-        let progress = (position + inward * candidate - a).dot(&edge) / length;
+        let (center_x, center_y) = (x + inward_x * candidate, y + inward_y * candidate);
+        let progress = ((center_x - a_x) * edge_x + (center_y - a_y) * edge_y) / length;
         if candidate * 2.0 > min_thickness && length > candidate && (0.0..=length).contains(&progress) {
             radius = radius.min(candidate);
         }
