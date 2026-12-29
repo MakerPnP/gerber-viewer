@@ -39,7 +39,7 @@ rand = "0.10.0"
 lyon = "1.0"
 nalgebra = { version = "0.35.0" , default-features = false }
 # Polygon boolean operations
-i_overlay = "9.5.0"
+i_overlay = { version = "9.5.0", features = ["allow_multithreading"] }
 
 # Errors
 thiserror = "2.0.12"
