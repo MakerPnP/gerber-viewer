@@ -20,5 +20,9 @@ profile-with-puffin = [
     "dep:puffin_http",
 ]
 
+# keep other crates optimized
+[profile.dev.package."*"]
+opt-level = 3
+
 # delete this, it's just a cargo workspace workaround
 [workspace]
