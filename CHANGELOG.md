@@ -22,16 +22,17 @@ Possible log types:
 - [added] Support for thermal macro primitives.
 - [added] Support for the deprecated moiré macro primitive.
 - [added] Find the gerber commands that drew or cleared a position, using `GerberLayer::objects_at`. Can be filtered by the
-  kind of object and by polarity. See `GerberObject` for the available information.
+  kind of object and by polarity, and `HitTest` can make thin lines easier to find. See `GerberObject` for the available
+  information.
 - [added] Added `GerberRenderer::paint_object`, to highlight an object.
-- [added] Added `GerberRenderer::screen_to_gerber_coordinates`.
+- [added] Added `GerberRenderer::screen_to_gerber_coordinates` and `GerberRenderer::points_to_gerber_units`.
 - [added] Added `RenderConfiguration::show_contours`, to draw the contours of the final image instead of filling it.
 - [added] Added `RenderConfiguration::minimum_width`, areas that are thinner than this are drawn using this width, so that
   they remain visible regardless of the zoom level. The default is 1 point.
-- [added] Added `GerberLayer::zero_width_lines`, for renderers that need to show lines and arcs which are drawn using a
-  zero-width aperture. They're not part of the image.
-- [added] Added `RenderConfiguration::show_zero_width_lines`, to show lines and arcs which are drawn using a zero-width
-  aperture. Off by default, since they're not part of the image.
+- [added] Added `GerberLayer::zero_size_objects`, `GerberObject::is_zero_size` and `GerberObject::path`, for renderers that
+  need to show objects which are drawn using a zero-size aperture. They're not part of the image.
+- [added] Added `RenderConfiguration::show_zero_size_objects`, to show objects which are drawn using a zero-size aperture.
+  Off by default, since they're not part of the image.
 - [changed] `GerberRenderer` now draws the final image, so clear objects and macro exposure are rendered correctly.
 - [changed] `GerberLayer::bounding_box` excludes areas that have been cleared.
 - [changed] Update `gerber_parser`, which now supports files that don't have one command per line, single digit G-codes,

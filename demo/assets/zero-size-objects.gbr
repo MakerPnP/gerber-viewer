@@ -1,6 +1,6 @@
-G04 Lines and arcs that are drawn using a zero-width aperture, these are valid, but they are not part of the image*
+G04 Objects that are drawn using a zero-size aperture, these are valid, but they are not part of the image*
 G04 See "Zero-size Apertures" in the gerber spec, 2024.05, page 50*
-G04 Use the 'Zero-width lines' checkbox in the toolbar to show them*
+G04 Use the 'Zero-size objects' checkbox in the toolbar to show them*
 %FSLAX46Y46*%
 %MOMM*%
 %LPD*%
@@ -25,7 +25,7 @@ D12*
 X008000000Y008000000D02*
 X018000000D01*
 
-G04 --- Everything below uses the zero-width aperture ---*
+G04 --- Everything below uses the zero-size aperture ---*
 D10*
 
 G04 The outline of a board, with rounded corners*
@@ -82,7 +82,15 @@ X024000000Y008000000D02*
 X036000000D01*
 %LPD*%
 
-G04 A flash, only lines and arcs are shown so this one is never visible*
+G04 Flashes, which are shown as dots. Component layers use these for local fiducials*
 X030000000Y010000000D03*
+X033000000Y010000000D03*
+
+G04 A rectangle, only circles are allowed to have a size of zero so this one is never visible*
+%ADD14R,0.000000X0.000000*%
+D14*
+X024000000Y012000000D02*
+X036000000D01*
+X030000000Y013000000D03*
 
 M02*

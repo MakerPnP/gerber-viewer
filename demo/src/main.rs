@@ -9,10 +9,13 @@ use gerber_viewer::BoundingBox;
 use gerber_viewer::GerberTransform;
 use gerber_viewer::gerber_parser::parse;
 use gerber_viewer::{
-    GerberLayer, GerberObject, GerberRenderer, HighlightStyle, ObjectKinds, PolarityFilter, RenderConfiguration,
-    ToPosition, UiState, ViewState, draw_arrow, draw_crosshair, draw_marker, draw_outline,
+    GerberLayer, GerberObject, GerberRenderer, HighlightStyle, HitTest, ObjectKinds, PolarityFilter,
+    RenderConfiguration, ToPosition, UiState, ViewState, draw_arrow, draw_crosshair, draw_marker, draw_outline,
 };
 use nalgebra::{Point2, Vector2, Vector3};
+
+/// Thin and zero-size objects can be highlighted when the cursor is within half of this distance, in points.
+const HIT_TEST_WIDTH: f32 = 6.0;
 
 #[derive(Clone, Copy, Debug)]
 struct Settings {
@@ -125,12 +128,10 @@ impl DisplayOptions {
             ui.checkbox(
                 &mut self
                     .renderer_configuration
-                    .show_zero_width_lines,
-                "Zero-width lines",
+                    .show_zero_size_objects,
+                "Zero-size objects",
             )
-            .on_hover_text(
-                "Shows lines and arcs that were drawn using a zero-width aperture, which are not part of the image",
-            );
+            .on_hover_text("Shows objects that were drawn using a zero-size aperture, which are not part of the image");
             ui.checkbox(&mut self.highlight_objects, "Highlight objects")
                 .on_hover_text("Highlights the topmost object at the cursor");
             ui.checkbox(&mut self.show_bounding_box, "Bounding box (red)")
@@ -334,13 +335,21 @@ impl GerberViewerInstance {
                 // Find the objects at the cursor, and highlight the last one that was drawn
                 //
 
+                let hit_test = HitTest {
+                    minimum_width: renderer
+                        .points_to_gerber_units(HIT_TEST_WIDTH)
+                        .unwrap_or_default(),
+                    include_zero_size: options
+                        .renderer_configuration
+                        .show_zero_size_objects,
+                };
                 let objects: Vec<&GerberObject> = response
                     .hover_pos()
                     .filter(|_| options.highlight_objects)
                     .and_then(|position| renderer.screen_to_gerber_coordinates(position))
                     .map(|position| {
                         self.gerber_layer
-                            .objects_at(position, ObjectKinds::ALL, PolarityFilter::All)
+                            .objects_at(position, ObjectKinds::ALL, PolarityFilter::All, hit_test)
                             .collect()
                     })
                     .unwrap_or_default();
@@ -418,7 +427,7 @@ enum DemoKind {
     Rectangles,
     RegionNonOverlappingContours,
     ThinLines,
-    ZeroWidthLines,
+    ZeroSizeObjects,
     EasyEdaUnclosedRegionTest1,
     Arcs,
     RectangularStrokes,
@@ -553,9 +562,9 @@ impl DemoApp {
                 },
             ),
             Demo::new(
-                DemoKind::ZeroWidthLines,
-                "Zero-width lines",
-                include_str!("../assets/zero-width-lines.gbr"),
+                DemoKind::ZeroSizeObjects,
+                "Zero-size objects",
+                include_str!("../assets/zero-size-objects.gbr"),
                 Settings::image_settings(),
             ),
             Demo::new(

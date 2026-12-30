@@ -116,7 +116,7 @@ G01*
 G04 Flash*
 X1300000Y500000D03*
 
-G04 --- Row 5: 0.000000 inches, zero, only visible when zero-width lines are shown, see "Zero-size Apertures" in the gerber spec, 2024.05, page 50 ---*
+G04 --- Row 5: 0.000000 inches, zero, only visible when zero-size objects are shown, see "Zero-size Apertures" in the gerber spec, 2024.05, page 50 ---*
 D20*
 X0Y250000D03*
 X40000Y250000D03*

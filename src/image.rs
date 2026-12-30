@@ -522,6 +522,11 @@ impl ObjectImager {
         }
     }
 
+    /// In gerber units.
+    pub fn curve_tolerance(&self) -> f64 {
+        self.tolerance
+    }
+
     /// The area which is affected by the object, regardless of its polarity.
     pub fn object_image(&self, object: &GraphicalObject) -> GerberImage {
         self.create_image(|tracer| match object_extent(object).is_finite() {
@@ -1351,6 +1356,15 @@ mod painters_algorithm_tests {
         let inverse = Matrix2::new(m.m22, -m.m12, -m.m21, m.m11) / determinant;
         let point = Point2::from(inverse * (point.coords - object.transform.translation()));
 
+        let is_without_width = match &object.shape {
+            ObjectShape::Draw(draw) => draw.pen.largest_width() == 0.0,
+            ObjectShape::Arc(stroke) => stroke.pen.largest_width() == 0.0,
+            _ => false,
+        };
+        if is_without_width {
+            return false;
+        }
+
         match &object.shape {
             ObjectShape::Flash(aperture) => {
                 let is_hole = aperture
@@ -1383,7 +1397,7 @@ mod painters_algorithm_tests {
                     true => ((point - draw.start).dot(&direction) / length_squared).clamp(0.0, 1.0),
                     false => 0.0,
                 };
-                diameter > 0.0 && distance(draw.start + direction * progress, point) <= diameter / 2.0
+                distance(draw.start + direction * progress, point) <= diameter / 2.0
             }
             ObjectShape::Arc(stroke) => {
                 let arc = &stroke.arc;
@@ -1401,10 +1415,7 @@ mod painters_algorithm_tests {
                     let end = arc.center + Vector2::new(angle.cos(), angle.sin()) * arc.radius;
                     distance(end, point) <= half_width
                 };
-                diameter > 0.0
-                    && (arc_covers(arc, half_width, point)
-                        || is_near_end(arc.start_angle)
-                        || is_near_end(arc.end_angle()))
+                arc_covers(arc, half_width, point) || is_near_end(arc.start_angle) || is_near_end(arc.end_angle())
             }
             ObjectShape::Region(contours) => contours
                 .iter()

@@ -7,7 +7,7 @@ use std::path::Path;
 use gerber_viewer::gerber_parser::parse;
 use gerber_viewer::gerber_types::{Aperture, GerberCode, Mirroring, Polarity};
 use gerber_viewer::{
-    ApertureTransformation, GerberLayer, GerberObject, MacroPrimitive, ObjectDetails, ObjectKind, ObjectKinds,
+    ApertureTransformation, GerberLayer, GerberObject, HitTest, MacroPrimitive, ObjectDetails, ObjectKind, ObjectKinds,
     PolarityFilter,
 };
 use nalgebra::Point2;
@@ -38,7 +38,7 @@ fn build_layer(body: &str) -> GerberLayer {
 
 fn find_all(layer: &GerberLayer, x: f64, y: f64) -> Vec<&GerberObject> {
     layer
-        .objects_at(Point2::new(x, y), ObjectKinds::ALL, PolarityFilter::All)
+        .objects_at(Point2::new(x, y), ObjectKinds::ALL, PolarityFilter::All, HitTest::EXACT)
         .collect()
 }
 
@@ -84,7 +84,7 @@ fn find_objects_using_filters(
     let layer = build_layer(ALL_KINDS);
 
     let objects: Vec<_> = layer
-        .objects_at(Point2::new(0.0, 0.0), kinds, polarity)
+        .objects_at(Point2::new(0.0, 0.0), kinds, polarity, HitTest::EXACT)
         .collect();
 
     assert_eq!(indexes(&objects), expected);
@@ -99,7 +99,7 @@ fn find_arcs(#[case] kinds: ObjectKinds, #[case] polarity: PolarityFilter, #[cas
     let layer = build_layer(ALL_KINDS);
 
     let objects: Vec<_> = layer
-        .objects_at(Point2::new(3.3, 3.3), kinds, polarity)
+        .objects_at(Point2::new(3.3, 3.3), kinds, polarity, HitTest::EXACT)
         .collect();
 
     assert_eq!(indexes(&objects), expected);
@@ -128,6 +128,116 @@ fn objects_are_not_found_in_their_holes(#[case] aperture: &str) {
     assert_eq!(indexes(&find_all(&layer, 0.0, 0.0)), [0]);
     assert_eq!(indexes(&find_all(&layer, 4.0, 4.0)), [1]);
     assert!(find_all(&layer, 5.1, 0.0).is_empty());
+}
+
+/// Everything is on, or crosses, the X axis.
+///
+/// Indexes: 0 = 1mm line, 1 = 0.01mm line, 2 = zero-size line, 3 = zero-size arc, 4 = zero-size flash, 5 = clear zero-size
+/// flash, 6 = zero-size rectangle, which is invalid.
+const THIN_OBJECTS: &str = "%ADD10C,1*%\n%ADD11C,0.01*%\n%ADD12C,0*%\n%ADD13R,0X0*%\n\
+    D10*\nX0Y-5000000D02*\nY5000000D01*\n\
+    D11*\nX10000000Y-5000000D02*\nY5000000D01*\n\
+    D12*\nX20000000Y-5000000D02*\nY5000000D01*\n\
+    G03*\nX35000000Y0D02*\nX35000000Y0I-5000000J0D01*\nG01*\n\
+    X40000000Y0D03*\n\
+    %LPC*%\nX50000000Y0D03*\n%LPD*%\n\
+    D13*\nX60000000Y0D03*\n";
+
+#[rstest]
+// the edge is at 0.5, a minimum width doesn't affect objects that are already wider.
+#[case::inside_wide_line(0.49, &[0], &[0], &[0])]
+#[case::beside_wide_line(0.51, &[], &[], &[])]
+#[case::inside_thin_line(10.004, &[1], &[1], &[1])]
+#[case::near_thin_line(10.39, &[], &[1], &[1])]
+#[case::beside_thin_line(10.41, &[], &[], &[])]
+#[case::near_zero_size_line(20.39, &[], &[], &[2])]
+#[case::beside_zero_size_line(20.41, &[], &[], &[])]
+#[case::near_zero_size_arc(35.39, &[], &[], &[3])]
+#[case::center_of_zero_size_arc(30.0, &[], &[], &[])]
+#[case::near_zero_size_flash(39.61, &[], &[], &[4])]
+#[case::beside_zero_size_flash(39.59, &[], &[], &[])]
+#[case::clear_zero_size_flash(50.0, &[], &[], &[])]
+#[case::invalid_zero_size_flash(60.0, &[], &[], &[])]
+fn find_thin_and_zero_size_objects(
+    #[case] x: f64,
+    #[case] exact: &[usize],
+    #[case] thin: &[usize],
+    #[case] thin_and_zero_size: &[usize],
+) {
+    let layer = build_layer(THIN_OBJECTS);
+    let find = |hit_test| {
+        let objects: Vec<_> = layer
+            .objects_at(Point2::new(x, 0.0), ObjectKinds::ALL, PolarityFilter::All, hit_test)
+            .collect();
+        indexes(&objects)
+    };
+
+    assert_eq!(HitTest::default(), HitTest::EXACT);
+    assert_eq!(find(HitTest::EXACT), exact);
+    assert_eq!(
+        find(HitTest {
+            minimum_width: 0.8,
+            include_zero_size: false
+        }),
+        thin
+    );
+    assert_eq!(
+        find(HitTest {
+            minimum_width: 0.8,
+            include_zero_size: true
+        }),
+        thin_and_zero_size
+    );
+}
+
+/// They're shown on top of the image.
+#[test]
+fn zero_size_objects_are_found_first() {
+    let layer =
+        build_layer("%ADD10C,0*%\n%ADD11C,5*%\nD10*\nX0Y0D03*\nX-1000000Y0D02*\nX1000000D01*\nD11*\nX0Y0D03*\n");
+    let hit_test = HitTest {
+        minimum_width: 0.1,
+        include_zero_size: true,
+    };
+    let find = |kinds, polarity| {
+        let objects: Vec<_> = layer
+            .objects_at(Point2::origin(), kinds, polarity, hit_test)
+            .collect();
+        indexes(&objects)
+    };
+
+    assert_eq!(find(ObjectKinds::ALL, PolarityFilter::All), [1, 0, 2]);
+    assert_eq!(find(ObjectKinds::FLASHES, PolarityFilter::All), [0, 2]);
+    assert!(find(ObjectKinds::ALL, PolarityFilter::Clear).is_empty());
+}
+
+/// Small flashes and thin regions are easier to find too, holes that are visible still aren't part of the object.
+#[test]
+fn find_small_flashes_and_regions() {
+    let layer = build_layer(
+        "%ADD10R,0.1X0.1*%\n%ADD11R,10X10X4*%\nD10*\nX0Y0D03*\n\
+        G36*\nX10000000Y0D02*\nX20000000D01*\nY100000D01*\nX10000000D01*\nY0D01*\nG37*\n\
+        D11*\nX40000000Y0D03*\n",
+    );
+    let find = |x, y| {
+        let hit_test = HitTest {
+            minimum_width: 1.0,
+            include_zero_size: false,
+        };
+        let objects: Vec<_> = layer
+            .objects_at(Point2::new(x, y), ObjectKinds::ALL, PolarityFilter::All, hit_test)
+            .collect();
+        indexes(&objects)
+    };
+
+    assert_eq!(find(0.49, 0.0), [0]);
+    assert!(find(0.51, 0.0).is_empty());
+    assert_eq!(find(15.0, 0.54), [1]);
+    assert_eq!(find(15.0, -0.44), [1]);
+    assert!(find(15.0, 0.56).is_empty());
+    assert_eq!(find(42.01, 0.0), [2]);
+    assert!(find(41.99, 0.0).is_empty());
+    assert!(find(45.01, 0.0).is_empty());
 }
 
 #[test]
@@ -175,7 +285,7 @@ fn objects_match_the_image() {
             );
 
             let is_dark = layer
-                .objects_at(position, ObjectKinds::ALL, PolarityFilter::All)
+                .objects_at(position, ObjectKinds::ALL, PolarityFilter::All, HitTest::EXACT)
                 .next()
                 .is_some_and(|object| object.polarity() == Polarity::Dark);
 

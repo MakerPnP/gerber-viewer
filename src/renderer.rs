@@ -5,13 +5,16 @@ use nalgebra::{Matrix2, Matrix3, Point2, Vector2};
 
 use crate::geometry::GerberTransform;
 use crate::image_mesh::{MeshTile, MeshVertex};
-use crate::{GerberImage, GerberLayer, GerberObject, ViewState};
+use crate::{GerberImage, GerberLayer, GerberObject, ObjectKind, ViewState};
 
 /// When drawing contours, vertices that are closer together than this are skipped. In points.
 const MIN_CONTOUR_SEGMENT_LENGTH: f32 = 0.5;
 
 /// Length of the segment that replaces a sharp corner of a contour, see [`cut_off_sharp_corners`]. In points.
 const MIN_CORNER_LENGTH: f32 = 0.01;
+
+/// The diameter of the dot for a flash of a zero-size aperture, relative to the width of a zero-size line.
+const ZERO_SIZE_FLASH_SCALE: f32 = 3.0;
 
 #[derive(Debug, Clone)]
 pub struct RenderConfiguration {
@@ -26,11 +29,14 @@ pub struct RenderConfiguration {
     ///
     /// Only affects what's visible, not the image itself. Areas that are thicker than 1mm are never affected.
     pub minimum_width: f32,
-    /// Lines and arcs drawn using a zero-width aperture are not part of the image, but some EDA tools use them for things
-    /// like outlines.
+    /// Shows objects that were drawn using a zero-size aperture, some EDA tools use them for things like outlines.
     ///
-    /// They are drawn on top of the image using the minimum width, or 1.0 if there isn't one.
-    pub show_zero_width_lines: bool,
+    /// This is a viewing aid, the gerber spec (2024.05) says that zero-size objects do not affect the image and are not
+    /// visualized.
+    ///
+    /// Lines and arcs are drawn on top of the image using the minimum width, or 1.0 if there isn't one. Flashes are drawn
+    /// as a slightly larger dot.
+    pub show_zero_size_objects: bool,
 }
 
 impl Default for RenderConfiguration {
@@ -39,7 +45,7 @@ impl Default for RenderConfiguration {
             show_contours: false,
             contour_width: 1.0,
             minimum_width: 1.0,
-            show_zero_width_lines: false,
+            show_zero_size_objects: false,
         }
     }
 }
@@ -101,6 +107,14 @@ impl<'a> GerberRenderer<'a> {
         self.transform.to_gerber(position)
     }
 
+    /// Converts a distance on the screen, use this to find the minimum width for [`HitTest`](crate::HitTest).
+    ///
+    /// Returns `None` if the layer isn't visible, e.g. when the scale is 0.
+    pub fn points_to_gerber_units(&self, points: f32) -> Option<f64> {
+        let scale = self.transform.scale();
+        (scale > 0.0 && scale.is_finite()).then(|| points as f64 / scale)
+    }
+
     #[profiling::function]
     pub fn paint_layer(&self, painter: &egui::Painter, base_color: Color32) {
         let image = self.layer.image();
@@ -114,35 +128,64 @@ impl<'a> GerberRenderer<'a> {
             false => self.paint_filled(painter, image, base_color),
         }
 
-        if self.configuration.show_zero_width_lines {
-            self.paint_zero_width_lines(painter, base_color);
+        if self
+            .configuration
+            .show_zero_size_objects
+        {
+            self.paint_zero_size_objects(
+                painter,
+                self.layer.zero_size_objects(),
+                Stroke::new(self.zero_size_width(), base_color),
+            );
+        }
+    }
+
+    /// The width used for objects that don't have one.
+    fn zero_size_width(&self) -> f32 {
+        match self.configuration.show_contours {
+            true => self.configuration.contour_width,
+            false if self.configuration.minimum_width > 0.0 => self.configuration.minimum_width,
+            false => 1.0,
         }
     }
 
     #[profiling::function]
-    fn paint_zero_width_lines(&self, painter: &egui::Painter, color: Color32) {
-        let width = match self.configuration.show_contours {
-            true => self.configuration.contour_width,
-            false if self.configuration.minimum_width > 0.0 => self.configuration.minimum_width,
-            false => 1.0,
-        };
-
-        self.paint_paths(
-            painter,
-            self.layer
-                .zero_width_lines()
-                .iter()
-                .map(|path| self.simplify_path(path)),
-            Stroke::new(width, color),
-            Shape::line,
-        );
+    fn paint_zero_size_objects<'o>(
+        &self,
+        painter: &egui::Painter,
+        objects: impl Iterator<Item = &'o GerberObject> + Clone,
+        stroke: Stroke,
+    ) {
+        for (is_flash, width) in [(false, stroke.width), (true, stroke.width * ZERO_SIZE_FLASH_SCALE)] {
+            self.paint_paths(
+                painter,
+                objects
+                    .clone()
+                    .filter(|object| (object.kind() == ObjectKind::Flash) == is_flash)
+                    .map(|object| self.simplify_path(&object.path())),
+                Stroke::new(width, stroke.color),
+                Shape::line,
+            );
+        }
     }
 
     /// Highlight an object, by painting the entire area it affects on top of the layer.
     ///
+    /// Zero-size objects have no area, so their path is painted using the color of the outline.
+    ///
     /// * `object` must be from the same layer.
     #[profiling::function]
     pub fn paint_object(&self, painter: &egui::Painter, object: &GerberObject, style: &HighlightStyle) {
+        if object.is_zero_size() {
+            let width = self.zero_size_width() + style.outline.width;
+            self.paint_zero_size_objects(
+                painter,
+                std::iter::once(object),
+                Stroke::new(width, style.outline.color),
+            );
+            return;
+        }
+
         self.paint_filled(painter, object.image(), style.fill);
         self.paint_contours(painter, object.image(), style.outline);
     }
@@ -336,6 +379,11 @@ impl ScreenTransform {
         let linear = &self.linear;
         linear.m11 * linear.m22 - linear.m12 * linear.m21
     }
+
+    /// Points per gerber unit.
+    fn scale(&self) -> f64 {
+        self.determinant().abs().sqrt()
+    }
 }
 
 /// Converts tiles of the image to something which epaint can draw.
@@ -354,7 +402,7 @@ struct MeshPainter {
 impl MeshPainter {
     fn new(transform: ScreenTransform, feathering: f32, minimum_width: f32, color: Color32) -> Self {
         let linear = transform.linear;
-        let scale = transform.determinant().abs().sqrt();
+        let scale = transform.scale();
 
         Self {
             transform,
@@ -643,29 +691,30 @@ mod image_tests {
         );
     }
 
-    const ZERO_WIDTH_LINES: &str = "%FSLAX26Y26*%\n%MOMM*%\nG75*\nG01*\n%ADD10C,0*%\n%ADD11C,1*%\n\
+    const ZERO_SIZE_OBJECTS: &str = "%FSLAX26Y26*%\n%MOMM*%\nG75*\nG01*\n%ADD10C,0*%\n%ADD11C,1*%\n\
         D11*\nX8000000Y8000000D03*\nD10*\n\
         X-5000000Y0D02*\nX5000000D01*\n\
         X3000000Y-5000000D02*\nG03*\nX3000000Y-5000000I-3000000J0D01*\nG01*\n\
+        X-5000000Y5000000D03*\n\
         %LPC*%\nX-5000000Y4000000D02*\nX5000000D01*\nM02*\n";
 
     #[rstest]
     #[case::hidden(false, false, 4.0, None)]
     #[case::shown(true, false, 4.0, Some(COLOR))]
     #[case::shown_with_contours(true, true, 0.0, Some(COLOR))]
-    fn test_zero_width_lines(
-        #[case] show_zero_width_lines: bool,
+    fn test_zero_size_objects(
+        #[case] show_zero_size_objects: bool,
         #[case] show_contours: bool,
         #[case] minimum_width: f32,
         #[case] expected: Option<Color32>,
     ) {
-        assert!(!RenderConfiguration::default().show_zero_width_lines);
-        let layer = build_layer(ZERO_WIDTH_LINES);
+        assert!(!RenderConfiguration::default().show_zero_size_objects);
+        let layer = build_layer(ZERO_SIZE_OBJECTS);
         let configuration = RenderConfiguration {
             show_contours,
             contour_width: 4.0,
             minimum_width,
-            show_zero_width_lines,
+            show_zero_size_objects,
         };
         let renderer = GerberRenderer::new(&configuration, view(), &GerberTransform::default(), &layer);
 
@@ -678,6 +727,62 @@ mod image_tests {
         assert_eq!(color_at(-3.02, -5.03), expected);
         // clear lines are never visible
         assert_eq!(color_at(1.02, 4.03), None);
+
+        // flashes are 3 times as wide as lines
+        let flash = renderer.gerber_to_screen_coordinates(&Point2::new(-5.0, 5.0));
+        let find_color = |offset| self::color_at(&primitives, flash + offset);
+        assert_eq!(find_color(Vec2::new(4.0, 0.3)), expected);
+        assert_eq!(find_color(Vec2::new(8.0, 0.0)), None);
+    }
+
+    /// Zero-size objects don't have an area to highlight
+    #[rstest]
+    #[case::line(1, (1.02, 0.03))]
+    #[case::arc(2, (0.02, -8.02))]
+    #[case::flash(3, (-5.01, 5.02))]
+    fn test_highlight_zero_size_object(#[case] index: usize, #[case] position: (f64, f64)) {
+        let layer = build_layer(ZERO_SIZE_OBJECTS);
+        let configuration = RenderConfiguration::default();
+        let renderer = GerberRenderer::new(&configuration, view(), &GerberTransform::default(), &layer);
+        let style = HighlightStyle {
+            outline: Stroke::new(3.0, Color32::WHITE),
+            ..HighlightStyle::default()
+        };
+
+        let primitives = paint_using(|painter| renderer.paint_object(painter, &layer.objects()[index], &style));
+
+        let position = renderer.gerber_to_screen_coordinates(&Point2::new(position.0, position.1));
+        assert_eq!(color_at(&primitives, position), Some(Color32::WHITE));
+        // the other objects are not highlighted
+        let other = renderer.gerber_to_screen_coordinates(&Point2::new(8.02, 8.03));
+        assert_eq!(color_at(&primitives, other), None);
+    }
+
+    /// Everything that's visible can be found, using the same width.
+    #[test]
+    fn test_points_to_gerber_units() {
+        let layer = build_layer(ZERO_SIZE_OBJECTS);
+        let configuration = RenderConfiguration::default();
+        let transform = GerberTransform {
+            rotation: 0.5,
+            scale: 2.0,
+            ..GerberTransform::default()
+        };
+        let renderer = GerberRenderer::new(&configuration, view(), &transform, &layer);
+
+        let distance = renderer
+            .points_to_gerber_units(6.0)
+            .unwrap();
+
+        let position = |x| renderer.gerber_to_screen_coordinates(&Point2::new(x, 0.0));
+        assert!((position(0.0).distance(position(distance)) - 6.0).abs() < 1e-3);
+
+        let hidden = ViewState {
+            scale: 0.0,
+            ..view()
+        };
+        let renderer = GerberRenderer::new(&configuration, hidden, &transform, &layer);
+        assert_eq!(renderer.points_to_gerber_units(6.0), None);
     }
 
     /// Contours that are too small to be drawn as a line

@@ -8,7 +8,7 @@ use gerber_types::{Polarity, Unit};
 use nalgebra::{Point2, Vector2};
 
 use crate::geometry::BoundingBox;
-use crate::image::{GerberImage, ObjectImager};
+use crate::image::{GerberImage, ImageShape, ObjectImager};
 use crate::objects::{ApertureTransformation, GraphicalObject, ObjectShape, ObjectSource};
 use crate::types::Exposure;
 
@@ -111,6 +111,30 @@ impl PolarityFilter {
             PolarityFilter::Clear => polarity == Polarity::Clear,
         }
     }
+}
+
+/// How precise [`GerberLayer::objects_at`](crate::GerberLayer::objects_at) is.
+///
+/// Use the same rules for searching as for drawing, so that users can find the things they can see.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct HitTest {
+    /// Objects that are thinner than this are treated as if they have this width, so that they're easier to find. In gerber
+    /// units.
+    ///
+    /// When using egui see `GerberRenderer::points_to_gerber_units`.
+    pub minimum_width: f64,
+    /// Include [zero-size objects](GerberObject::is_zero_size), but not the clear ones since those are never visible.
+    ///
+    /// They have no area, so this also needs a minimum width.
+    pub include_zero_size: bool,
+}
+
+impl HitTest {
+    /// Only find objects that affect the position on the film.
+    pub const EXACT: Self = Self {
+        minimum_width: 0.0,
+        include_zero_size: false,
+    };
 }
 
 /// The definition of an object. Coordinates and sizes are in gerber units, with all transformations applied.
@@ -286,6 +310,54 @@ impl GerberObject {
         self.bounding_box.contains(position) && self.image().contains(position)
     }
 
+    /// Returns true if the object was drawn using a circle aperture that has a diameter of zero.
+    ///
+    /// Spec 4.3.3 "Zero-size objects do not affect the image but they can be used to indicate locations in the image plane".
+    /// e.g. some EDA tools use them for outlines, and local fiducials on component layers must be flashes of a zero-size
+    /// aperture.
+    ///
+    /// The [`image`](Self::image) is empty, use [`path`](Self::path) instead.
+    pub fn is_zero_size(&self) -> bool {
+        self.object.is_zero_size()
+    }
+
+    /// The path that the center of the aperture followed, arcs are converted to short lines. A flash has a single point, and
+    /// regions have none.
+    pub fn path(&self) -> Vec<Point2<f64>> {
+        self.object
+            .path(self.imager.curve_tolerance())
+    }
+
+    /// Like [`contains`](Self::contains), but treats the object as if it's at least as wide as the minimum width.
+    pub(crate) fn is_near(&self, position: Point2<f64>, minimum_width: f64) -> bool {
+        let half_width = minimum_width.max(0.0) / 2.0;
+        let margin = Vector2::new(half_width, half_width);
+        let bounds = BoundingBox {
+            min: self.bounding_box.min - margin,
+            max: self.bounding_box.max + margin,
+        };
+
+        // avoids creating the image of every object
+        if !bounds.contains(position) {
+            return false;
+        }
+
+        if self.is_zero_size() {
+            return distance_to_path(position, &self.path()) <= half_width;
+        }
+
+        let image = self.image();
+        image.contains(position)
+            || image.shapes().iter().any(|shape| {
+                let margin = half_width - estimate_thickness(shape) / 2.0;
+                margin > 0.0
+                    && shape.contours().iter().any(|contour| {
+                        let closing_edge = [contour[contour.len() - 1], contour[0]];
+                        distance_to_path(position, contour).min(distance_to_path(position, &closing_edge)) <= margin
+                    })
+            })
+    }
+
     /// Find the primitives which affect a position, the last one is returned first and decides if the position is part of
     /// the aperture. Empty if the object isn't a flash of an aperture macro.
     ///
@@ -310,5 +382,77 @@ impl GerberObject {
                 exposure: primitive.exposure() == Exposure::Add,
             })
             .collect()
+    }
+}
+
+/// Returns infinity when the path is empty.
+fn distance_to_path(position: Point2<f64>, path: &[Point2<f64>]) -> f64 {
+    let distance_to = |point: Point2<f64>| (position.x - point.x).hypot(position.y - point.y);
+
+    match path {
+        [] => f64::INFINITY,
+        [point] => distance_to(*point),
+        _ => path
+            .windows(2)
+            .map(|edge| {
+                let direction = edge[1] - edge[0];
+                let length_squared = direction.dot(&direction);
+                let fraction = match length_squared > 0.0 {
+                    true => ((position - edge[0]).dot(&direction) / length_squared).clamp(0.0, 1.0),
+                    false => 0.0,
+                };
+                distance_to(edge[0] + direction * fraction)
+            })
+            .fold(f64::INFINITY, f64::min),
+    }
+}
+
+/// The width of a rectangle that has the same area and perimeter, so it's exact for rectangles and circles, and nearly exact
+/// for anything that's long and thin.
+fn estimate_thickness(shape: &ImageShape) -> f64 {
+    let area = shape.area();
+    let perimeter: f64 = shape
+        .contours()
+        .iter()
+        .flat_map(|contour| {
+            contour
+                .iter()
+                .zip(contour.iter().cycle().skip(1))
+        })
+        .map(|(a, b)| (a.x - b.x).hypot(a.y - b.y))
+        .sum();
+    if perimeter == 0.0 {
+        return 0.0;
+    }
+
+    let half_perimeter = perimeter / 2.0;
+    let discriminant = half_perimeter.powi(2) - 4.0 * area;
+    match discriminant > 0.0 {
+        true => (half_perimeter - discriminant.sqrt()) / 2.0,
+        // rounder than a square
+        false => 4.0 * area / perimeter,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::none(&[], f64::INFINITY)]
+    #[case::point(&[(3.0, 4.0)], 5.0)]
+    #[case::beside_a_line(&[(-10.0, 2.0), (10.0, 2.0)], 2.0)]
+    #[case::beyond_the_end(&[(3.0, 4.0), (30.0, 4.0)], 5.0)]
+    #[case::no_length(&[(3.0, 4.0), (3.0, 4.0)], 5.0)]
+    #[case::nearest_edge(&[(-10.0, 2.0), (10.0, 2.0), (10.0, -1.0), (-10.0, -1.0)], 1.0)]
+    fn test_distance_to_path(#[case] path: &[(f64, f64)], #[case] expected: f64) {
+        let path: Vec<_> = path
+            .iter()
+            .map(|(x, y)| Point2::new(*x, *y))
+            .collect();
+
+        assert_eq!(distance_to_path(Point2::origin(), &path), expected);
     }
 }

@@ -285,22 +285,32 @@ impl GraphicalObject {
         bounding_box
     }
 
-    /// The path of a line or an arc that has no width, and thus no area. Returns `None` for everything else.
+    /// Spec 4.3.3 "Zero-size Apertures", only standard circle apertures are allowed to have a diameter of zero.
+    pub fn is_zero_size(&self) -> bool {
+        let has_zero_size_pen = |pen: &Pen| matches!(pen, Pen::Circle { diameter } if *diameter == 0.0);
+
+        match &self.shape {
+            ObjectShape::Flash(aperture) => aperture.is_zero_size,
+            ObjectShape::Draw(draw) => has_zero_size_pen(&draw.pen),
+            ObjectShape::Arc(stroke) => has_zero_size_pen(&stroke.pen),
+            ObjectShape::Region(_) => false,
+        }
+    }
+
+    /// The path of the center of the aperture, which is a single point for flashes. Empty for regions.
     ///
     /// * `curve_tolerance` in gerber units.
-    pub fn zero_width_line(&self, curve_tolerance: f64) -> Option<Vec<Point2<f64>>> {
+    pub fn path(&self, curve_tolerance: f64) -> Vec<Point2<f64>> {
         match &self.shape {
-            ObjectShape::Draw(draw) if draw.pen.largest_width() == 0.0 => {
-                let draw = draw.transformed(&self.transform);
-                Some(vec![draw.start, draw.end])
-            }
-            ObjectShape::Arc(stroke) if stroke.pen.largest_width() == 0.0 => Some(
-                stroke
-                    .arc
-                    .transformed(&self.transform)
-                    .flatten(curve_tolerance),
-            ),
-            _ => None,
+            ObjectShape::Flash(_) => vec![Point2::from(self.transform.translation)],
+            ObjectShape::Draw(draw) => [draw.start, draw.end]
+                .map(|point| self.transform.apply(point))
+                .to_vec(),
+            ObjectShape::Arc(stroke) => stroke
+                .arc
+                .transformed(&self.transform)
+                .flatten(curve_tolerance),
+            ObjectShape::Region(_) => Vec::new(),
         }
     }
 }
@@ -325,6 +335,8 @@ pub(crate) struct FlashAperture {
     pub macro_content_indexes: Vec<usize>,
     /// A hole in the center, which is NOT included in the primitives.
     pub hole_diameter: Option<f64>,
+    /// See [`GraphicalObject::is_zero_size`]
+    pub is_zero_size: bool,
 }
 
 /// The shape that's moved along a path to create a draw or an arc. It's never rotated to align it with the path.

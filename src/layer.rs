@@ -8,7 +8,7 @@ use nalgebra::{Point2, Vector2};
 use super::GerberImageTransform;
 use crate::geometry::BoundingBox;
 use crate::image::{GerberImage, ImageOptions};
-use crate::inspect::{GerberObject, ObjectKinds, PolarityFilter, create_gerber_objects};
+use crate::inspect::{GerberObject, HitTest, ObjectKinds, PolarityFilter, create_gerber_objects};
 use crate::interpreter::{build_objects, find_unit};
 use crate::objects::{GraphicalObject, ObjectTransform};
 use crate::types::Exposure;
@@ -25,8 +25,8 @@ pub struct GerberLayer {
     curve_tolerance: f64,
     /// Created when needed
     objects: OnceLock<Arc<[GerberObject]>>,
-    /// Not part of the image
-    zero_width_lines: Arc<[Vec<Point2<f64>>]>,
+    /// Indexes of the dark ones, so that the objects are only created when there are any.
+    zero_size_objects: Arc<[usize]>,
 }
 
 impl GerberLayer {
@@ -86,10 +86,11 @@ impl GerberLayer {
             false => image.bounding_box().clone(),
         };
         let image_transform = GerberLayer::build_image_transform(&commands);
-        let zero_width_lines = objects
+        let zero_size_objects = objects
             .iter()
-            .filter(|object| object.polarity == Polarity::Dark)
-            .filter_map(|object| object.zero_width_line(curve_tolerance))
+            .enumerate()
+            .filter(|(_, object)| object.polarity == Polarity::Dark && object.is_zero_size())
+            .map(|(index, _)| index)
             .collect();
 
         Self {
@@ -99,7 +100,7 @@ impl GerberLayer {
             image_transform,
             curve_tolerance,
             objects: OnceLock::new(),
-            zero_width_lines,
+            zero_size_objects,
         }
     }
 
@@ -119,15 +120,6 @@ impl GerberLayer {
     #[cfg(feature = "egui")]
     pub fn prepare_for_rendering(&self) {
         self.image.mesh();
-    }
-
-    /// The paths of the lines and arcs that were drawn, not cleared, using a zero-width aperture. Arcs are converted to
-    /// short lines.
-    ///
-    /// They're valid, but are not part of the [`image`](Self::image) since they have no area. Some EDA tools use them for
-    /// things like outlines, so renderers can optionally show them, using a width of their choice.
-    pub fn zero_width_lines(&self) -> &[Vec<Point2<f64>>] {
-        &self.zero_width_lines
     }
 
     /// The final image, with polarity taken into account.
@@ -158,6 +150,16 @@ impl GerberLayer {
         })
     }
 
+    /// The dark objects which are [zero-size](GerberObject::is_zero_size), in the order they were drawn.
+    ///
+    /// They're not part of the [`image`](Self::image), but renderers can optionally show them, using a width of their choice.
+    /// See [`GerberObject::path`].
+    pub fn zero_size_objects(&self) -> impl DoubleEndedIterator<Item = &GerberObject> + Clone {
+        self.zero_size_objects
+            .iter()
+            .map(|index| &self.objects()[*index])
+    }
+
     /// Find the objects that drew, or cleared, a position on the film. The last object to be drawn is returned first.
     ///
     /// Objects do not affect the areas inside their holes, so they are not found there.
@@ -166,18 +168,34 @@ impl GerberLayer {
     ///   `GerberRenderer::screen_to_gerber_coordinates`.
     /// * `kinds` e.g. `ObjectKinds::ALL` or `ObjectKinds::FLASHES | ObjectKinds::REGIONS`.
     ///
-    /// The first object found using `ObjectKinds::ALL` and `PolarityFilter::All` decides if the position is dark or clear.
+    /// * `hit_test` use [`HitTest::EXACT`] to only find objects which affect the position, or a minimum width to make thin
+    ///   and zero-size objects easier to find. Zero-size objects are returned first, since they're shown on top.
+    ///
+    /// The first object found using `ObjectKinds::ALL`, `PolarityFilter::All` and `HitTest::EXACT` decides if the position is
+    /// dark or clear.
     pub fn objects_at(
         &self,
         position: Point2<f64>,
         kinds: ObjectKinds,
         polarity: PolarityFilter,
+        hit_test: HitTest,
     ) -> impl Iterator<Item = &GerberObject> {
-        self.objects()
+        let zero_size_objects = self
+            .zero_size_objects()
+            .rev()
+            .filter(move |_| hit_test.include_zero_size);
+        let other_objects = self
+            .objects()
             .iter()
             .rev()
+            .filter(|object| !object.is_zero_size());
+
+        zero_size_objects
+            .chain(other_objects)
             .filter(move |object| {
-                kinds.contains(object.kind()) && polarity.matches(object.polarity()) && object.contains(position)
+                kinds.contains(object.kind())
+                    && polarity.matches(object.polarity())
+                    && object.is_near(position, hit_test.minimum_width)
             })
     }
 

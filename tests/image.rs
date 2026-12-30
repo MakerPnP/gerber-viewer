@@ -8,7 +8,7 @@ use gerber_viewer::gerber_parser::parse;
 use gerber_viewer::gerber_types::{
     Aperture, ApertureDefinition, ApertureMacro, Command, ExtendedCode, MacroDecimal, MoirePrimitive,
 };
-use gerber_viewer::{BoundingBox, GerberImage, GerberLayer, ImageOptions};
+use gerber_viewer::{BoundingBox, GerberImage, GerberLayer, GerberObject, ImageOptions};
 use nalgebra::Point2;
 use rstest::rstest;
 
@@ -160,7 +160,7 @@ fn objects_without_an_area_have_a_bounding_box_but_no_image(
 
 /// They're not part of the image, but renderers can optionally show them.
 #[test]
-fn zero_width_lines() {
+fn zero_size_objects() {
     let layer = build_layer(
         "%ADD10C,0*%\n%ADD11C,1*%\n\
         D11*\nX0Y0D02*\nX5000000D01*\n\
@@ -170,11 +170,16 @@ fn zero_width_lines() {
         %LPC*%\nX0Y3000000D02*\nX5000000D01*\n",
     );
 
-    let [line, arc] = layer.zero_width_lines() else {
-        panic!("unexpected lines: {:?}", layer.zero_width_lines());
+    let paths: Vec<_> = layer
+        .zero_size_objects()
+        .map(GerberObject::path)
+        .collect();
+    let [line, arc, flash] = &paths[..] else {
+        panic!("unexpected paths: {paths:?}");
     };
 
     assert_eq!(line, &[Point2::new(0.0, 1.0), Point2::new(5.0, 2.0)]);
+    assert_eq!(flash, &[Point2::new(0.0, 0.0)]);
 
     let distance = |a: Point2<f64>, b: Point2<f64>| (a.x - b.x).hypot(a.y - b.y);
     assert!(arc.len() > 10);
@@ -187,6 +192,44 @@ fn zero_width_lines() {
 
     // only the line with a width
     assert_area(layer.image(), 5.0 + PI * 0.25);
+}
+
+/// Spec 4.3.3 "Zero-size Apertures", they're only allowed for standard circle apertures.
+#[rstest]
+#[case::circle("C,0", 2)]
+#[case::rectangle("R,0X0", 0)]
+#[case::obround("O,0X0", 0)]
+#[case::polygon("P,0X4", 0)]
+#[case::macro_aperture("DOT", 0)]
+#[case::thin_circle("C,0.000001", 0)]
+fn only_circles_can_be_zero_size(#[case] aperture: &str, #[case] expected_count: usize) {
+    let layer = build_layer(&format!(
+        "%AMDOT*\n1,1,0,0,0*%\n%ADD10{aperture}*%\nD10*\nX0Y0D02*\nX5000000D01*\nX0Y0D03*\n"
+    ));
+
+    assert_eq!(layer.zero_size_objects().count(), expected_count);
+    let actual_count = layer
+        .objects()
+        .iter()
+        .filter(|object| object.is_zero_size())
+        .count();
+    assert_eq!(actual_count, expected_count);
+}
+
+/// The path has the transformations of the block, and its polarity.
+#[test]
+fn zero_size_objects_in_blocks() {
+    let layer = build_layer(
+        "%ADD10C,0*%\n%ABD12*%\nD10*\nX1000000Y0D02*\nX3000000D01*\n%AB*%\n\
+        D12*\n%LR90*%\nX10000000Y0D03*\n%LPC*%\nX20000000D03*\n",
+    );
+
+    let paths: Vec<_> = layer
+        .zero_size_objects()
+        .map(GerberObject::path)
+        .collect();
+
+    assert_eq!(paths, [[Point2::new(10.0, 1.0), Point2::new(10.0, 3.0)]]);
 }
 
 //

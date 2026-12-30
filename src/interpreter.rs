@@ -139,6 +139,7 @@ fn collect_flash_apertures(commands: &[Command]) -> HashMap<i32, LocalAperture> 
                 primitives,
                 macro_content_indexes,
                 hole_diameter,
+                is_zero_size: matches!(aperture, Aperture::Circle(circle) if circle.diameter == 0.0),
             }),
             pen,
         });

@@ -56,8 +56,7 @@ The objects in a gerber file are combined to create the final image, as they wou
 `GerberLayer::image()` to access it. The image consists of filled shapes with holes, which do not overlap, and doesn't
 depend on egui, so it can be used to draw or export the layer using other methods.
 
-Lines and arcs drawn using a zero-width aperture are not part of the image, use `GerberLayer::zero_width_lines()` to access
-them.
+Objects drawn using a zero-size aperture are not part of the image, use `GerberLayer::zero_size_objects()` to access them.
 
 The image supports dark/clear polarity (LP), exposure in macros, and holes in all standard apertures.
 
@@ -70,9 +69,15 @@ gerber file. The last object that was drawn is returned first, and the search ca
 let position = renderer.screen_to_gerber_coordinates(cursor_position)?;
 
 // everything
-layer.objects_at(position, ObjectKinds::ALL, PolarityFilter::All);
+layer.objects_at(position, ObjectKinds::ALL, PolarityFilter::All, HitTest::EXACT);
 // flashes and regions which cleared the position
-layer.objects_at(position, ObjectKinds::FLASHES | ObjectKinds::REGIONS, PolarityFilter::Clear);
+layer.objects_at(position, ObjectKinds::FLASHES | ObjectKinds::REGIONS, PolarityFilter::Clear, HitTest::EXACT);
+// everything, including thin lines and zero-size objects that are up to 3 points away
+let hit_test = HitTest {
+    minimum_width: renderer.points_to_gerber_units(6.0)?,
+    include_zero_size: true,
+};
+layer.objects_at(position, ObjectKinds::ALL, PolarityFilter::All, hit_test);
 ```
 
 Each `GerberObject` provides its command, aperture, position, etc. Use `GerberRenderer::paint_object()` to highlight one, or
@@ -125,7 +130,7 @@ The list of supported features will be improved as developer time permits, if yo
 | ✅         | X/Y Offset of layer                        |
 | ✅         | Contours of the final image                |
 | ✅         | Minimum width for thin lines               |
-| ✅         | Showing zero-width lines (optional)        |
+| ✅         | Showing zero-size objects (optional)       |
 | ✅         | Finding and highlighting objects           |
 
 ### Unsupported deprecated features
