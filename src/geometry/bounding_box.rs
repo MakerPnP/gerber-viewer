@@ -1,6 +1,7 @@
 use log::trace;
 use nalgebra::{Matrix3, Point2, Vector2, Vector3};
 
+#[cfg(feature = "egui")]
 use crate::ToPos2;
 use crate::geometry::transform::GerberTransform;
 
