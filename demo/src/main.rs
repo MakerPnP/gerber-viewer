@@ -91,12 +91,51 @@ impl Settings {
     }
 }
 
+/// Options in the toolbar, these apply to all the demos.
+struct DisplayOptions {
+    renderer_configuration: RenderConfiguration,
+    highlight_objects: bool,
+    /// Axis-aligned bounding box of the transformed layer (RED)
+    show_bounding_box: bool,
+    /// Bounding box of the layer, transformed with the layer (GREEN)
+    show_layer_bounding_box: bool,
+}
+
+impl Default for DisplayOptions {
+    fn default() -> Self {
+        Self {
+            renderer_configuration: RenderConfiguration::default(),
+            highlight_objects: true,
+            show_bounding_box: true,
+            show_layer_bounding_box: true,
+        }
+    }
+}
+
+impl DisplayOptions {
+    fn ui(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(
+                &mut self
+                    .renderer_configuration
+                    .show_contours,
+                "Show contours",
+            )
+            .on_hover_text("Draws the contours of the image instead of filling it");
+            ui.checkbox(&mut self.highlight_objects, "Highlight objects")
+                .on_hover_text("Highlights the topmost object at the cursor");
+            ui.checkbox(&mut self.show_bounding_box, "Bounding box (red)")
+                .on_hover_text("Axis-aligned bounding box of the transformed layer");
+            ui.checkbox(&mut self.show_layer_bounding_box, "Layer bounding box (green)")
+                .on_hover_text("Bounding box of the layer, rotates with the layer");
+        });
+    }
+}
+
 struct GerberViewerInstance {
     settings: Settings,
 
     gerber_layer: GerberLayer,
-    renderer_configuration: RenderConfiguration,
-    highlight_objects: bool,
     /// Descriptions of the objects at the cursor, updated every frame.
     objects_at_cursor: Vec<String>,
     view_state: ViewState,
@@ -126,8 +165,6 @@ impl GerberViewerInstance {
         Self {
             settings,
             gerber_layer,
-            renderer_configuration: RenderConfiguration::default(),
-            highlight_objects: true,
             objects_at_cursor: Vec::new(),
             view_state: Default::default(),
             ui_state: Default::default(),
@@ -174,7 +211,7 @@ impl GerberViewerInstance {
         self.needs_view_fitting = false;
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, frame_delta: f32) {
+    fn ui(&mut self, ui: &mut egui::Ui, options: &DisplayOptions, frame_delta: f32) {
         egui::Panel::bottom(ui.scope_id().with("bottom_panel")).show(ui, |ui| {
             let message = self
                 .ui_state
@@ -182,18 +219,6 @@ impl GerberViewerInstance {
                 .map(|coords| format!("X:{:.6}, Y:{:.6}", coords.x, coords.y))
                 .unwrap_or("None".to_string());
             ui.label(format!("Coordinates: {}", message));
-
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(
-                    &mut self
-                        .renderer_configuration
-                        .show_contours,
-                    "Show contours",
-                )
-                .on_hover_text("Draws the contours of the image instead of filling it");
-                ui.checkbox(&mut self.highlight_objects, "Highlight objects")
-                    .on_hover_text("Highlights the topmost object at the cursor");
-            });
 
             ui.add(egui::Label::new(format!("Objects: {}", self.objects_at_cursor.join(", "))).truncate());
         });
@@ -287,7 +312,7 @@ impl GerberViewerInstance {
                 draw_crosshair(&painter, self.ui_state.center_screen_pos, Color32::LIGHT_GRAY);
 
                 let renderer = GerberRenderer::new(
-                    &self.renderer_configuration,
+                    &options.renderer_configuration,
                     self.view_state,
                     &self.transform,
                     &self.gerber_layer,
@@ -302,7 +327,7 @@ impl GerberViewerInstance {
 
                 let objects: Vec<&GerberObject> = response
                     .hover_pos()
-                    .filter(|_| self.highlight_objects)
+                    .filter(|_| options.highlight_objects)
                     .and_then(|position| renderer.screen_to_gerber_coordinates(position))
                     .map(|position| {
                         self.gerber_layer
@@ -325,8 +350,12 @@ impl GerberViewerInstance {
                     })
                     .collect();
 
-                draw_outline(&painter, bbox_vertices_screen, Color32::RED);
-                draw_outline(&painter, outline_vertices_screen, Color32::GREEN);
+                if options.show_bounding_box {
+                    draw_outline(&painter, bbox_vertices_screen, Color32::RED);
+                }
+                if options.show_layer_bounding_box {
+                    draw_outline(&painter, outline_vertices_screen, Color32::GREEN);
+                }
 
                 let screen_radius = self.settings.marker_radius * self.view_state.scale;
 
@@ -419,6 +448,7 @@ impl Demo {
 struct DemoApp {
     demos: Vec<Demo>,
     instances: HashMap<DemoKind, GerberViewerInstance>,
+    display_options: DisplayOptions,
 
     last_frame_time: Instant,
     focussed_demo_kind: Option<DemoKind>,
@@ -576,6 +606,7 @@ impl DemoApp {
         Self {
             demos,
             instances,
+            display_options: DisplayOptions::default(),
             last_frame_time: Instant::now(),
             focussed_demo_kind: None,
         }
@@ -602,6 +633,8 @@ impl eframe::App for DemoApp {
                     ui.label("by Dominic Clifton (2025)");
                 });
             });
+
+        egui::Panel::top("toolbar").show(ui, |ui| self.display_options.ui(ui));
 
         egui::Panel::left("left_panel").show(ui, |ui| {
             ui.heading("Available demos");
@@ -710,7 +743,7 @@ impl eframe::App for DemoApp {
                         }
                     }
 
-                    instance.ui(ui, frame_delta);
+                    instance.ui(ui, &self.display_options, frame_delta);
                 });
 
             if !open {
