@@ -33,7 +33,7 @@ gerber-types = "0.7.0"
 # Gerber parser (optional, see README.md)
 #gerber_parser = { version = "0.5.0", optional = true }
 # currently un-released, using latest gerber_parser with support for moiré primitives and commands that aren't one per line
-gerber_parser = { git = "https://github.com/MakerPnP/gerber-parser.git", rev = "bec6ea1c3b2185a318d6dde86883019c08866649", optional = true }
+gerber_parser = { git = "https://github.com/MakerPnP/gerber-parser.git", rev = "950ee37c70b0f98414d6145e2942285b23e5fda8", optional = true }
 #gerber_parser = { path = "../gerber-parser", optional = true }
 
 # Math

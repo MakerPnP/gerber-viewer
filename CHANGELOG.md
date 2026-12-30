@@ -29,8 +29,8 @@ Possible log types:
 - [changed] `GerberRenderer` now draws the final image, so clear objects and macro exposure are rendered correctly.
 - [changed] `GerberLayer::bounding_box` excludes areas that have been cleared.
 - [changed] Update `gerber_parser`, which now supports files that don't have one command per line, single digit G-codes,
-  unicode escapes and more of the deprecated macro primitives. This is a breaking change for users of the re-exported
-  crate, since `GerberParserErrorWithContext::line` is replaced by `context`.
+  unicode escapes, macros with a single letter name and more of the deprecated macro primitives. This is a breaking change
+  for users of the re-exported crate, since `GerberParserErrorWithContext::line` is replaced by `context`.
 - [removed] The debug options in `RenderConfiguration`: `use_unique_shape_colors`, `use_shape_numbering`,
   `use_vertex_numbering` and `use_shape_bboxes`. Find and highlight objects instead.
 - [removed] The `profile-renderables` cargo feature, since individual primitives are no longer rendered.
