@@ -1,5 +1,4 @@
 G04 Moire macro primitives, spec 8.2.6, deprecated since 2021*
-G04 These are only visible when they are supported by the version of gerber-parser that is used, 0.5.0 does not*
 %FSLAX46Y46*%
 %MOMM*%
 G01*

@@ -20,8 +20,7 @@ Possible log types:
 - [added] Support for object mirroring, rotation and scaling (LM, LR, LS).
 - [added] Support for draws and arcs with rectangle apertures (deprecated).
 - [added] Support for thermal macro primitives.
-- [added] Support for the deprecated moiré macro primitive. `gerber_parser` 0.5.0 doesn't support it, so it can only be used
-  when commands are created using `gerber_types`.
+- [added] Support for the deprecated moiré macro primitive.
 - [added] Find the gerber commands that drew or cleared a position, using `GerberLayer::objects_at`. Can be filtered by the
   kind of object and by polarity. See `GerberObject` for the available information.
 - [added] Added `GerberRenderer::paint_object`, to highlight an object.
@@ -29,6 +28,9 @@ Possible log types:
 - [added] Added `RenderConfiguration::show_contours`, to draw the contours of the final image instead of filling it.
 - [changed] `GerberRenderer` now draws the final image, so clear objects and macro exposure are rendered correctly.
 - [changed] `GerberLayer::bounding_box` excludes areas that have been cleared.
+- [changed] Update `gerber_parser`, which now supports files that don't have one command per line, single digit G-codes,
+  unicode escapes and more of the deprecated macro primitives. This is a breaking change for users of the re-exported
+  crate, since `GerberParserErrorWithContext::line` is replaced by `context`.
 - [removed] The debug options in `RenderConfiguration`: `use_unique_shape_colors`, `use_shape_numbering`,
   `use_vertex_numbering` and `use_shape_bboxes`. Find and highlight objects instead.
 - [removed] The `profile-renderables` cargo feature, since individual primitives are no longer rendered.

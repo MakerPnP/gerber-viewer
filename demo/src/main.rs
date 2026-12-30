@@ -568,7 +568,6 @@ impl DemoApp {
                 include_str!("../assets/macro-thermal.gbr"),
                 Settings::image_settings(),
             ),
-            // `gerber_parser` 0.5.0 doesn't support this primitive, so only the outline of the board is visible.
             Demo::new(
                 DemoKind::MacroMoire,
                 "Macro - Moiré",

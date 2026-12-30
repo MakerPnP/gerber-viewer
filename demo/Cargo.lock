@@ -1402,8 +1402,7 @@ dependencies = [
 [[package]]
 name = "gerber_parser"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73f675010c0dda2e38b3f276c45d96e743758929d4e6ae81052dcde35daf8dc1"
+source = "git+https://github.com/MakerPnP/gerber-parser.git?rev=bec6ea1c3b2185a318d6dde86883019c08866649#bec6ea1c3b2185a318d6dde86883019c08866649"
 dependencies = [
  "anyhow",
  "gerber-types",
