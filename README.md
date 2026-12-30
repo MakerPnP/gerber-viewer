@@ -102,6 +102,7 @@ The list of supported features will be improved as developer time permits, if yo
 | ✅         | Concave and convex polygon primitive |                                     |
 | ✅         | Outline primitive                    |                                     |
 | ✅         | Thermal primitive                    |                                     |
+| ✅         | Moiré primitive                      | Deprecated since 2021, not supported by `gerber_parser` 0.5.0 |
 | ✅         | Linear plotting (G01)                |                                     |
 | ✅         | Circle apertures with holes          |                                     |
 | ✅         | Circular plotting (G02/G03)          | Currently only with circle aperture |

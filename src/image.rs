@@ -21,7 +21,7 @@ use nalgebra::{Point2, Vector2};
 use crate::geometry::{BoundingBox, flatten_arc_interior, flatten_circle, flatten_contour};
 #[cfg(feature = "egui")]
 use crate::image_mesh::{ImageMesh, MeshOptions};
-use crate::layer::{GerberPrimitive, ThermalGerberPrimitive, WithBoundingBox};
+use crate::layer::{GerberPrimitive, MoireGerberPrimitive, ThermalGerberPrimitive, WithBoundingBox};
 use crate::objects::{
     ArcStroke, ContourSegment, DrawStroke, FlashAperture, GraphicalObject, ObjectShape, ObjectTransform,
 };
@@ -650,6 +650,7 @@ impl ObjectTracer {
             }
             GerberPrimitive::Ring(ring) => self.trace_ring(ring.center, ring.radius, ring.width),
             GerberPrimitive::Thermal(thermal) => self.trace_thermal(thermal),
+            GerberPrimitive::Moire(moire) => self.trace_moire(moire),
             GerberPrimitive::Polygon(polygon) => self.trace_outline(
                 polygon
                     .vertices
@@ -683,9 +684,14 @@ impl ObjectTracer {
     }
 
     fn trace_ring(&self, center: Point2<f64>, radius: f64, width: f64) -> Vec<GridContour> {
-        let outer = self.trace_circle(center, radius + width / 2.0);
+        self.trace_annulus(center, radius + width / 2.0, radius - width / 2.0)
+    }
+
+    /// There's no hole if the inner radius is 0, or less.
+    fn trace_annulus(&self, center: Point2<f64>, outer_radius: f64, inner_radius: f64) -> Vec<GridContour> {
+        let outer = self.trace_circle(center, outer_radius);
         let inner = self
-            .trace_circle(center, radius - width / 2.0)
+            .trace_circle(center, inner_radius)
             .map(|mut contour| {
                 contour.reverse();
                 contour
@@ -706,7 +712,7 @@ impl ObjectTracer {
         } = *thermal;
 
         if gap <= 0.0 {
-            return self.trace_ring(center, (outer_radius + inner_radius) / 2.0, outer_radius - inner_radius);
+            return self.trace_annulus(center, outer_radius, inner_radius);
         }
 
         // Where the edges of two gaps cross. The inner circle disappears when it doesn't reach this.
@@ -732,6 +738,31 @@ impl ObjectTracer {
                 counter_clockwise(contour)
             })
             .collect()
+    }
+
+    fn trace_moire(&self, moire: &MoireGerberPrimitive) -> Vec<GridContour> {
+        let rings = moire
+            .rings()
+            .flat_map(|(outer_radius, inner_radius)| self.trace_annulus(moire.center, outer_radius, inner_radius));
+
+        let crosshair = moire
+            .crosshair()
+            .into_iter()
+            .flat_map(|(length, thickness)| {
+                [0.0, FRAC_PI_2].map(|angle| {
+                    let along = to_vertex(moire.rotation + angle, length / 2.0);
+                    let across = to_vertex(moire.rotation + angle + FRAC_PI_2, thickness / 2.0);
+                    let corners = [-along - across, along - across, along + across, across - along];
+                    counter_clockwise(
+                        corners
+                            .map(self.offset_from(moire.center))
+                            .to_vec(),
+                    )
+                })
+            })
+            .flatten();
+
+        rings.chain(crosshair).collect()
     }
 
     /// Includes both ends of the arc. The vertices are relative to the center.
@@ -1097,6 +1128,9 @@ mod painters_algorithm_tests {
     use std::io::BufReader;
     use std::path::{Path, PathBuf};
 
+    use gerber_types::{
+        Aperture, ApertureDefinition, ApertureMacro, Command, ExtendedCode, MacroDecimal, MoirePrimitive,
+    };
     use nalgebra::Matrix2;
     use rand::rngs::SmallRng;
     use rand::{RngExt, SeedableRng};
@@ -1119,6 +1153,12 @@ mod painters_algorithm_tests {
     }
 
     fn primitive_covers(primitive: &GerberPrimitive, point: Point2<f64>) -> bool {
+        let unrotated = |center: Point2<f64>, rotation: f64| {
+            let offset = point - center;
+            let (sin, cos) = rotation.sin_cos();
+            (offset.x * cos + offset.y * sin, offset.y * cos - offset.x * sin)
+        };
+
         match primitive {
             GerberPrimitive::Circle(circle) => distance(circle.center, point) <= circle.diameter / 2.0,
             GerberPrimitive::Rectangle(rectangle) => {
@@ -1126,11 +1166,19 @@ mod painters_algorithm_tests {
                 (0.0..=rectangle.width).contains(&offset.x) && (0.0..=rectangle.height).contains(&offset.y)
             }
             GerberPrimitive::Ring(ring) => (distance(ring.center, point) - ring.radius).abs() <= ring.width / 2.0,
+            GerberPrimitive::Moire(moire) => {
+                let (x, y) = unrotated(moire.center, moire.rotation);
+                let is_in_ring = (0..moire.max_rings).any(|index| {
+                    let outer = moire.outer_radius - index as f64 * (moire.ring_thickness + moire.gap);
+                    outer > 0.0 && (outer - moire.ring_thickness..=outer).contains(&x.hypot(y))
+                });
+                let is_in_crosshair = x.abs().max(y.abs()) <= moire.crosshair_length / 2.0
+                    && x.abs().min(y.abs()) <= moire.crosshair_thickness / 2.0;
+
+                is_in_ring || is_in_crosshair
+            }
             GerberPrimitive::Thermal(thermal) => {
-                let offset = point - thermal.center;
-                let (sin, cos) = thermal.rotation.sin_cos();
-                let x = offset.x * cos + offset.y * sin;
-                let y = offset.y * cos - offset.x * sin;
+                let (x, y) = unrotated(thermal.center, thermal.rotation);
 
                 (thermal.inner_radius..=thermal.outer_radius).contains(&x.hypot(y))
                     && x.abs().min(y.abs()) >= thermal.gap / 2.0
@@ -1218,13 +1266,16 @@ mod painters_algorithm_tests {
         around(corners, 0.01)
     }
 
-    /// Returns the number of points which were compared
-    fn compare(path: &Path, sample_count: usize) -> usize {
+    fn compare_file(path: &Path, sample_count: usize) -> usize {
         let file = std::fs::File::open(path).unwrap();
         let doc = gerber_parser::parse(BufReader::new(file)).unwrap_or_else(|(doc, _)| doc);
-        let commands = doc.into_commands();
-        let unit = find_unit(&commands);
-        let objects = build_objects(&commands);
+        compare(&path.display().to_string(), &doc.into_commands(), sample_count)
+    }
+
+    /// Returns the number of points which were compared
+    fn compare(name: &str, commands: &[Command], sample_count: usize) -> usize {
+        let unit = find_unit(commands);
+        let objects = build_objects(commands);
         let image = GerberImage::from_objects(&objects, unit, &ImageOptions::default());
 
         let bounded: Vec<_> = objects
@@ -1279,10 +1330,55 @@ mod painters_algorithm_tests {
                 continue;
             }
 
-            assert_eq!(image.contains(point), expected, "file: {:?}, point: {}", path, point);
+            assert_eq!(image.contains(point), expected, "{}, point: {}", name, point);
             compared += 1;
         }
         compared
+    }
+
+    /// The parser doesn't support this primitive, so it can't be in the files of the demo.
+    #[test]
+    fn test_moire_matches_painters_algorithm() {
+        let value = MacroDecimal::Value;
+        // diameter, ring thickness, gap, max rings, crosshair thickness, crosshair length, angle
+        for (diameter, ring, gap, max_rings, thickness, length, angle) in [
+            (5.0, 0.5, 0.5, 2, 0.1, 6.0, 0.0),
+            (5.0, 0.5, 0.5, 2, 0.3, 6.0, 30.0),
+            (5.0, 0.7, 0.3, 100, 0.1, 4.0, 45.0),
+            (5.0, 0.7, 0.0, 2, 0.5, 1.0, -10.0),
+            (5.0, 0.2, 0.05, 4, 0.0, 6.0, 0.0),
+        ] {
+            let moire = MoirePrimitive::new()
+                .centered_at((value(1.0), value(2.0)))
+                .with_diameter(value(diameter))
+                .with_ring_thickness(value(ring))
+                .with_gap(value(gap))
+                .with_rings_max(max_rings)
+                .with_cross_thickness(value(thickness))
+                .with_cross_length(value(length))
+                .with_angle(value(angle));
+
+            let source = "%FSLAX26Y26*%\n%MOMM*%\n%ADD10C,1*%\nD10*\n%LMY*%\n%LR20*%\n%LS1.5*%\nX3000000Y0D03*\nM02*\n";
+            let commands: Vec<Command> = gerber_parser::parse(BufReader::new(source.as_bytes()))
+                .unwrap()
+                .into_commands()
+                .into_iter()
+                .flat_map(|command| match command {
+                    Command::ExtendedCode(ExtendedCode::ApertureDefinition(_)) => vec![
+                        Command::ExtendedCode(ExtendedCode::ApertureMacro(
+                            ApertureMacro::new("MOIRE").add_content(moire.clone()),
+                        )),
+                        Command::ExtendedCode(ExtendedCode::ApertureDefinition(ApertureDefinition::new(
+                            10,
+                            Aperture::Macro("MOIRE".to_string(), None),
+                        ))),
+                    ],
+                    command => vec![command],
+                })
+                .collect();
+
+            assert!(compare(&format!("{moire:?}"), &commands, 5_000) > 4_000);
+        }
     }
 
     /// Set `GERBER_TEST_DIR` to test other files, e.g. `GERBER_TEST_DIR=/path/to/gerbers cargo test painters`
@@ -1306,7 +1402,7 @@ mod painters_algorithm_tests {
         let compared: usize = std::thread::scope(|scope| {
             let threads: Vec<_> = paths
                 .iter()
-                .map(|path| scope.spawn(|| compare(path, 2_000)))
+                .map(|path| scope.spawn(|| compare_file(path, 2_000)))
                 .collect();
             threads
                 .into_iter()

@@ -1,0 +1,66 @@
+G04 Moire macro primitives, spec 8.2.6, deprecated since 2021*
+G04 These are only visible when they are supported by the version of gerber-parser that is used, 0.5.0 does not*
+%FSLAX46Y46*%
+%MOMM*%
+G01*
+
+G04 The outline of a board, with alignment targets*
+%ADD10C,0.2*%
+D10*
+X000000000Y000000000D02*
+X040000000D01*
+Y024000000D01*
+X000000000D01*
+Y000000000D01*
+
+%AMMoire*
+0 $1 Diameter*
+0 $2 Ring thickness*
+0 $3 Gap*
+0 $4 Crosshair thickness*
+0 $5 Crosshair length*
+0 $6 Rotation*
+0 The number of rings is 2*
+6,0,0,$1,$2,$3,2,$4,$5,$6*%
+
+G04 The example from the spec*
+%ADD11Moire,5X0.5X0.5X0.1X6X0*%
+D11*
+X005000000Y019000000D03*
+
+G04 Rotated*
+%ADD12Moire,5X0.5X0.5X0.1X6X45*%
+D12*
+X035000000Y019000000D03*
+
+G04 The maximum number of rings is not reached, the inner ring becomes a disc*
+%AMMoireDisc*
+6,0,0,6,0.5,0.4,100,0.1,7,0*%
+%ADD13MoireDisc*%
+D13*
+X005000000Y005000000D03*
+
+G04 No crosshair*
+%AMMoireRings*
+6,0,0,6,0.3,0.3,4,0,0,0*%
+%ADD14MoireRings*%
+D14*
+X035000000Y005000000D03*
+
+G04 Only a crosshair*
+%AMMoireCrosshair*
+6,0,0,0,0,0,0,0.3,6,0*%
+%ADD15MoireCrosshair*%
+D15*
+X015000000Y012000000D03*
+
+G04 Rotation is around the origin of the macro*
+%AMMoires*
+6,2.5,0,2,0.2,0.2,3,0.1,2.4,0*
+6,2.5,0,2,0.2,0.2,3,0.1,2.4,120*
+6,2.5,0,2,0.2,0.2,3,0.1,2.4,240*%
+%ADD16Moires*%
+D16*
+X025000000Y012000000D03*
+
+M02*

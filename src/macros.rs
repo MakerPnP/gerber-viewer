@@ -10,7 +10,9 @@ use crate::expressions::{
     ExpressionEvaluationError, MacroContext, evaluate_expression, macro_boolean_to_bool, macro_decimal_pair_to_f64,
     macro_decimal_to_f64, macro_integer_to_u32,
 };
-use crate::layer::{CircleGerberPrimitive, GerberPrimitive, PolygonGerberPrimitive, ThermalGerberPrimitive};
+use crate::layer::{
+    CircleGerberPrimitive, GerberPrimitive, MoireGerberPrimitive, PolygonGerberPrimitive, ThermalGerberPrimitive,
+};
 use crate::types::Exposure;
 
 /// Returns the primitives, in order, relative to the macro's origin.
@@ -291,12 +293,41 @@ fn process_content(
                 exposure: macro_boolean_to_bool(&polygon.exposure, macro_context)?.into(),
             })))
         }
-        MacroContent::Moire(_) => {
-            error!("Moire not supported");
-            Ok(None)
+        MacroContent::Moire(moire) => {
+            let center = macro_decimal_pair_to_f64(&moire.center, macro_context)?;
+            let diameter = macro_decimal_to_f64(&moire.diameter, macro_context)?;
+            let ring_thickness = macro_decimal_to_f64(&moire.ring_thickness, macro_context)?;
+            let gap = macro_decimal_to_f64(&moire.gap, macro_context)?;
+            let crosshair_thickness = macro_decimal_to_f64(&moire.cross_hair_thickness, macro_context)?;
+            let crosshair_length = macro_decimal_to_f64(&moire.cross_hair_length, macro_context)?;
+            let rotation_radians = macro_decimal_to_f64(&moire.angle, macro_context)?.to_radians();
+
+            let is_valid = [diameter, ring_thickness, gap, crosshair_thickness, crosshair_length]
+                .iter()
+                .all(|value| *value >= 0.0);
+            if !is_valid {
+                warn!(
+                    "Invalid moiré. diameter: {}, ring thickness: {}, gap: {}, crosshair thickness: {}, crosshair length: {}",
+                    diameter, ring_thickness, gap, crosshair_thickness, crosshair_length
+                );
+                return Ok(None);
+            }
+
+            Ok(Some(GerberPrimitive::Moire(MoireGerberPrimitive {
+                center: rotate_around_origin(center, rotation_radians),
+                outer_radius: diameter / 2.0,
+                ring_thickness,
+                gap,
+                max_rings: moire.max_rings,
+                crosshair_thickness,
+                crosshair_length,
+                rotation: rotation_radians,
+                // Spec 8.2.6 "Exposure is always on!"
+                exposure: Exposure::Add,
+            })))
         }
         MacroContent::Thermal(thermal) => {
-            let (center_x, center_y) = macro_decimal_pair_to_f64(&thermal.center, macro_context)?;
+            let center = macro_decimal_pair_to_f64(&thermal.center, macro_context)?;
             let outer_diameter = macro_decimal_to_f64(&thermal.outer_diameter, macro_context)?;
             let inner_diameter = macro_decimal_to_f64(&thermal.inner_diameter, macro_context)?;
             let gap = macro_decimal_to_f64(&thermal.gap, macro_context)?;
@@ -314,13 +345,8 @@ fn process_content(
                 return Ok(None);
             }
 
-            // Rotation is around the macro origin (0,0), not the center of the thermal
-            let (sin_theta, cos_theta) = rotation_radians.sin_cos();
-            let rotated_center_x = center_x * cos_theta - center_y * sin_theta;
-            let rotated_center_y = center_x * sin_theta + center_y * cos_theta;
-
             Ok(Some(GerberPrimitive::Thermal(ThermalGerberPrimitive {
-                center: Point2::new(rotated_center_x, rotated_center_y),
+                center: rotate_around_origin(center, rotation_radians),
                 outer_radius: outer_diameter / 2.0,
                 inner_radius: inner_diameter / 2.0,
                 gap,
@@ -354,4 +380,10 @@ fn process_content(
             Ok(None)
         }
     }
+}
+
+/// The rotation of a primitive is around the macro origin (0,0), not the center of the primitive.
+fn rotate_around_origin((x, y): (f64, f64), radians: f64) -> Point2<f64> {
+    let (sin, cos) = radians.sin_cos();
+    Point2::new(x * cos - y * sin, x * sin + y * cos)
 }

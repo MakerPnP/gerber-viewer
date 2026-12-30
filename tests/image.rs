@@ -5,6 +5,9 @@ use std::f64::consts::PI;
 use std::io::BufReader;
 
 use gerber_viewer::gerber_parser::parse;
+use gerber_viewer::gerber_types::{
+    Aperture, ApertureDefinition, ApertureMacro, Command, ExtendedCode, MacroDecimal, MoirePrimitive,
+};
 use gerber_viewer::{BoundingBox, GerberImage, GerberLayer, ImageOptions};
 use nalgebra::Point2;
 use rstest::rstest;
@@ -632,6 +635,180 @@ fn thermal_without_gaps_is_a_ring() {
 fn invalid_thermals_are_ignored(#[case] parameters: &str) {
     assert!(
         build_thermal(parameters, "")
+            .image()
+            .is_empty()
+    );
+}
+
+//
+// Moirés, spec 8.2.6
+//
+
+/// diameter, ring thickness, gap, maximum number of rings, crosshair thickness, crosshair length
+type MoireParameters = (f64, f64, f64, u32, f64, f64);
+
+/// The parser doesn't support this primitive, so the macro is added to the commands.
+fn build_moire(center: (f64, f64), parameters: MoireParameters, angle: f64) -> GerberLayer {
+    let (diameter, ring_thickness, gap, max_rings, crosshair_thickness, crosshair_length) = parameters;
+    let value = MacroDecimal::Value;
+    let moire = MoirePrimitive::new()
+        .centered_at((value(center.0), value(center.1)))
+        .with_diameter(value(diameter))
+        .with_ring_thickness(value(ring_thickness))
+        .with_gap(value(gap))
+        .with_rings_max(max_rings)
+        .with_cross_thickness(value(crosshair_thickness))
+        .with_cross_length(value(crosshair_length))
+        .with_angle(value(angle));
+
+    let source = format!("{HEADER}%ADD10C,1*%\nD10*\nX0Y0D03*\nM02*\n");
+    let commands = parse(BufReader::new(source.as_bytes()))
+        .expect("should parse")
+        .into_commands()
+        .into_iter()
+        .flat_map(|command| match command {
+            Command::ExtendedCode(ExtendedCode::ApertureDefinition(_)) => vec![
+                Command::ExtendedCode(ExtendedCode::ApertureMacro(
+                    ApertureMacro::new("MOIRE").add_content(moire.clone()),
+                )),
+                Command::ExtendedCode(ExtendedCode::ApertureDefinition(ApertureDefinition::new(
+                    10,
+                    Aperture::Macro("MOIRE".to_string(), None),
+                ))),
+            ],
+            command => vec![command],
+        })
+        .collect();
+    GerberLayer::new(commands)
+}
+
+#[test]
+fn moire() {
+    // the example from the spec
+    let layer = build_moire((0.0, 0.0), (5.0, 0.5, 0.5, 2, 0.1, 6.0), 0.0);
+    let image = layer.image();
+
+    // the crosshair connects the rings, and divides both of the gaps
+    assert_eq!(image.shapes().len(), 1);
+    assert_eq!(image.shapes()[0].holes().len(), 8);
+    // the parts of the rings which aren't covered by the crosshair have the same shape as a thermal
+    let crosshair_area = 2.0 * 6.0 * 0.1 - 0.1 * 0.1;
+    assert_area(
+        image,
+        crosshair_area + thermal_area(5.0, 4.0, 0.1) + thermal_area(3.0, 2.0, 0.1),
+    );
+
+    let diagonal = |radius: f64| (radius * 0.5_f64.sqrt(), radius * 0.5_f64.sqrt());
+    assert_points(
+        image,
+        &[
+            (0.0, 0.0),
+            (2.9, 0.04),
+            (-0.04, -2.9),
+            (1.75, 0.0),
+            diagonal(2.45),
+            diagonal(2.05),
+            diagonal(1.45),
+            diagonal(1.05),
+        ],
+        &[
+            (2.9, 0.06),
+            (3.1, 0.0),
+            diagonal(2.55),
+            diagonal(1.95),
+            diagonal(1.55),
+            diagonal(0.95),
+        ],
+    );
+    assert_bounding_box(image.bounding_box(), (-3.0, -3.0), (3.0, 3.0));
+}
+
+/// "The effective number of rings can be less if the center is reached. If there is not enough space for the inner ring it
+/// becomes a full disc."
+#[rstest]
+#[case::center_is_reached((10.0, 2.0, 1.0, 5, 0.0, 0.0), &[(5.0, 3.0), (2.0, 0.0)])]
+#[case::full_disc((8.0, 2.0, 1.0, 5, 0.0, 0.0), &[(4.0, 2.0), (1.0, 0.0)])]
+#[case::center_is_in_the_gap((10.0, 2.0, 3.5, 5, 0.0, 0.0), &[(5.0, 3.0)])]
+#[case::thick_ring((10.0, 20.0, 1.0, 1, 0.0, 0.0), &[(5.0, 0.0)])]
+#[case::maximum((20.0, 1.0, 1.0, 3, 0.0, 0.0), &[(10.0, 9.0), (8.0, 7.0), (6.0, 5.0)])]
+#[case::touching_rings((20.0, 1.0, 0.0, 3, 0.0, 0.0), &[(10.0, 7.0)])]
+#[case::very_large_maximum((10.0, 2.0, 1.0, u32::MAX, 0.0, 0.0), &[(5.0, 3.0), (2.0, 0.0)])]
+#[case::very_large_maximum_without_gap((10.0, 2.0, 0.0, u32::MAX, 0.0, 0.0), &[(5.0, 0.0)])]
+// "If the thickness is 0 there are no crosshairs", and "If the length is 0 there are no crosshairs"
+#[case::no_crosshair_length((10.0, 2.0, 1.0, 1, 1.0, 0.0), &[(5.0, 3.0)])]
+#[case::no_crosshair_thickness((10.0, 2.0, 1.0, 1, 0.0, 20.0), &[(5.0, 3.0)])]
+fn moire_rings(#[case] parameters: MoireParameters, #[case] expected_rings: &[(f64, f64)]) {
+    let layer = build_moire((0.0, 0.0), parameters, 0.0);
+    let image = layer.image();
+
+    assert_eq!(image.shapes().len(), expected_rings.len());
+    assert_area(
+        image,
+        expected_rings
+            .iter()
+            .map(|(outer, inner)| PI * (outer * outer - inner * inner))
+            .sum(),
+    );
+    let radius = expected_rings[0].0;
+    assert_bounding_box(image.bounding_box(), (-radius, -radius), (radius, radius));
+}
+
+#[rstest]
+#[case::no_rings((10.0, 2.0, 1.0, 0, 1.0, 8.0))]
+#[case::no_ring_thickness((10.0, 0.0, 1.0, 3, 1.0, 8.0))]
+#[case::no_diameter((0.0, 2.0, 1.0, 3, 1.0, 8.0))]
+fn moire_with_only_a_crosshair(#[case] parameters: MoireParameters) {
+    let layer = build_moire((0.0, 0.0), parameters, 0.0);
+
+    assert_area(layer.image(), 8.0 + 8.0 - 1.0);
+    assert_eq!(layer.image().shapes()[0].outer().len(), 12);
+    assert_bounding_box(layer.objects()[0].bounding_box(), (-4.0, -4.0), (4.0, 4.0));
+}
+
+/// "The primitive is rotated around the origin of the macro definition"
+#[test]
+fn rotated_moire() {
+    let layer = build_moire((20.0, 0.0), (10.0, 1.0, 1.0, 1, 1.0, 16.0), 30.0);
+
+    let center = (20.0 * 30.0_f64.to_radians().cos(), 10.0);
+    let at = |angle: f64| {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        (center.0 + 7.5 * cos, center.1 + 7.5 * sin)
+    };
+    assert_points(layer.image(), &[at(30.0), at(120.0), at(210.0), at(300.0), center], &[
+        at(0.0),
+        at(90.0),
+        at(180.0),
+        at(270.0),
+    ]);
+}
+
+/// The bounding box of the object is calculated from the parameters, it must match the image for every angle.
+#[rstest]
+fn moire_bounding_box(
+    #[values(0.0, 10.0, 45.0, 60.0, 90.0, -100.0)] angle: f64,
+    #[values((10.0, 1.0, 1.0, 2, 1.0, 16.0), (10.0, 1.0, 1.0, 2, 1.0, 10.2), (10.0, 1.0, 1.0, 2, 5.0, 2.0))]
+    parameters: MoireParameters,
+) {
+    let layer = build_moire((3.0, 4.0), parameters, angle);
+
+    let expected = layer.image().bounding_box();
+    assert_bounding_box(
+        layer.objects()[0].bounding_box(),
+        (expected.min.x, expected.min.y),
+        (expected.max.x, expected.max.y),
+    );
+}
+
+#[rstest]
+#[case::diameter((-1.0, 2.0, 1.0, 1, 1.0, 8.0))]
+#[case::ring_thickness((10.0, -2.0, 1.0, 1, 1.0, 8.0))]
+#[case::gap((10.0, 2.0, -1.0, 1, 1.0, 8.0))]
+#[case::crosshair_thickness((10.0, 2.0, 1.0, 1, -1.0, 8.0))]
+#[case::crosshair_length((10.0, 2.0, 1.0, 1, 1.0, -8.0))]
+fn invalid_moires_are_ignored(#[case] parameters: MoireParameters) {
+    assert!(
+        build_moire((0.0, 0.0), parameters, 0.0)
             .image()
             .is_empty()
     );

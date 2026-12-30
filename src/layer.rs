@@ -243,6 +243,31 @@ impl WithBoundingBox for ThermalGerberPrimitive {
     }
 }
 
+impl WithBoundingBox for MoireGerberPrimitive {
+    fn bounding_box(&self) -> BoundingBox {
+        let rings_extent = self
+            .rings()
+            .next()
+            .map_or(0.0, |(outer_radius, _)| outer_radius);
+
+        // Both lines have the same size, so the extent is the same in every direction.
+        let (sin, cos) = self.rotation.sin_cos();
+        let (long, short) = (sin.abs().max(cos.abs()), sin.abs().min(cos.abs()));
+        let (length, thickness) = self.crosshair().unwrap_or((0.0, 0.0));
+        let crosshair_extent = [length * long + thickness * short, length * short + thickness * long]
+            .into_iter()
+            .fold(0.0, f64::max)
+            / 2.0;
+
+        let extent = rings_extent.max(crosshair_extent);
+        let extent = Vector2::new(extent, extent);
+        BoundingBox {
+            min: self.center - extent,
+            max: self.center + extent,
+        }
+    }
+}
+
 impl WithBoundingBox for RectangleGerberPrimitive {
     fn bounding_box(&self) -> BoundingBox {
         let Self {
@@ -283,6 +308,7 @@ impl WithBoundingBox for GerberPrimitive {
             GerberPrimitive::Circle(primitive) => primitive.bounding_box(),
             GerberPrimitive::Ring(primitive) => primitive.bounding_box(),
             GerberPrimitive::Thermal(primitive) => primitive.bounding_box(),
+            GerberPrimitive::Moire(primitive) => primitive.bounding_box(),
             GerberPrimitive::Rectangle(primitive) => primitive.bounding_box(),
             GerberPrimitive::Polygon(primitive) => primitive.bounding_box(),
         }
@@ -305,6 +331,7 @@ pub(crate) enum GerberPrimitive {
     Rectangle(RectangleGerberPrimitive),
     Ring(RingGerberPrimitive),
     Thermal(ThermalGerberPrimitive),
+    Moire(MoireGerberPrimitive),
     Polygon(PolygonGerberPrimitive),
 }
 
@@ -363,6 +390,45 @@ impl ThermalGerberPrimitive {
     }
 }
 
+/// Concentric rings, with a crosshair on top.
+#[derive(Debug, Clone)]
+pub(crate) struct MoireGerberPrimitive {
+    pub center: Point2<f64>,
+    /// Of the outer ring
+    pub outer_radius: f64,
+    pub ring_thickness: f64,
+    /// Between the rings
+    pub gap: f64,
+    pub max_rings: u32,
+    pub crosshair_thickness: f64,
+    pub crosshair_length: f64,
+    /// In radians, the crosshair is on the X and Y axes when there's no rotation.
+    pub rotation: f64,
+    pub exposure: Exposure,
+}
+
+impl MoireGerberPrimitive {
+    /// The outer and inner radius of each ring, the outer one is first. The inner radius is 0 when the ring is a disc.
+    pub fn rings(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
+        // Rings that touch each other are a single ring
+        let (count, thickness) = match self.gap > 0.0 {
+            true => (self.max_rings, self.ring_thickness),
+            false => (self.max_rings.min(1), self.ring_thickness * self.max_rings as f64),
+        };
+
+        (0..count)
+            .map(move |index| self.outer_radius - index as f64 * (thickness + self.gap))
+            .take_while(move |outer_radius| *outer_radius > 0.0 && thickness > 0.0)
+            .map(move |outer_radius| (outer_radius, (outer_radius - thickness).max(0.0)))
+    }
+
+    /// The length and thickness of both lines, if there is a crosshair.
+    pub fn crosshair(&self) -> Option<(f64, f64)> {
+        (self.crosshair_length > 0.0 && self.crosshair_thickness > 0.0)
+            .then_some((self.crosshair_length, self.crosshair_thickness))
+    }
+}
+
 impl GerberPrimitive {
     pub fn exposure(&self) -> Exposure {
         match self {
@@ -370,6 +436,7 @@ impl GerberPrimitive {
             GerberPrimitive::Rectangle(primitive) => primitive.exposure,
             GerberPrimitive::Ring(primitive) => primitive.exposure,
             GerberPrimitive::Thermal(primitive) => primitive.exposure,
+            GerberPrimitive::Moire(primitive) => primitive.exposure,
             GerberPrimitive::Polygon(primitive) => primitive.exposure,
         }
     }
@@ -389,7 +456,7 @@ impl GerberPrimitive {
                 width: ring.width * scale,
                 exposure: ring.exposure,
             }),
-            // it's symmetrical, so mirroring only affects the angle.
+            // Thermals and moirés are symmetrical, so mirroring only affects the angle.
             GerberPrimitive::Thermal(thermal) => GerberPrimitive::Thermal(ThermalGerberPrimitive {
                 center: transform.apply(thermal.center),
                 outer_radius: thermal.outer_radius * scale,
@@ -397,6 +464,17 @@ impl GerberPrimitive {
                 gap: thermal.gap * scale,
                 rotation: transform.apply_to_angle(thermal.rotation),
                 exposure: thermal.exposure,
+            }),
+            GerberPrimitive::Moire(moire) => GerberPrimitive::Moire(MoireGerberPrimitive {
+                center: transform.apply(moire.center),
+                outer_radius: moire.outer_radius * scale,
+                ring_thickness: moire.ring_thickness * scale,
+                gap: moire.gap * scale,
+                max_rings: moire.max_rings,
+                crosshair_thickness: moire.crosshair_thickness * scale,
+                crosshair_length: moire.crosshair_length * scale,
+                rotation: transform.apply_to_angle(moire.rotation),
+                exposure: moire.exposure,
             }),
             GerberPrimitive::Rectangle(rectangle) if transform.is_translation_only() => {
                 GerberPrimitive::Rectangle(RectangleGerberPrimitive {
