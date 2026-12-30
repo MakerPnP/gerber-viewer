@@ -218,6 +218,35 @@ fn standard_apertures_with_holes(#[case] aperture: &str, #[case] outer_area: f64
     assert_points(&image, &[(1.0, 1.5)], &[(1.0, 0.0), (1.9, 0.0)]);
 }
 
+/// The commands are from https://github.com/MakerPnP/gerber-viewer/issues/11
+#[rstest]
+#[case::deprecated_aperture_select_prefix("G54")]
+#[case::no_prefix("")]
+fn dot_in_the_hole_of_a_ring(#[case] prefix: &str) {
+    let source = format!(
+        "%FSLAX26Y26*%\n%MOIN*%\n%ADD15C,0.039370*%\n%ADD19C,0.118110X0.094488*%\n\
+        {prefix}D19*\nX538584Y657834D03*\nX10722834Y4253114D03*\n\
+        {prefix}D15*\nX10722834Y4253114D03*\nM02*\n"
+    );
+    let doc = parse(BufReader::new(source.as_bytes())).expect("should parse");
+    assert!(doc.errors().is_empty(), "errors: {:?}", doc.errors());
+    let image = GerberLayer::new(doc.into_commands())
+        .image()
+        .clone();
+
+    let circle_area = |diameter: f64| PI * diameter * diameter / 4.0;
+    let ring_area = circle_area(0.118110) - circle_area(0.094488);
+    assert_eq!(image.shapes().len(), 3);
+    assert_area(&image, 2.0 * ring_area + circle_area(0.039370));
+
+    // the hole of the first ring is empty, the hole of the second contains the dot.
+    let (x, y) = (10.722834, 4.253114);
+    assert_points(&image, &[(x, y), (x + 0.018, y), (x + 0.053, y)], &[
+        (0.538584, 0.657834),
+        (x + 0.03, y),
+    ]);
+}
+
 //
 // Object transformations
 //

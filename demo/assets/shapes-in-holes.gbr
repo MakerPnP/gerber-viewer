@@ -1,0 +1,77 @@
+G04 Shapes drawn in the holes of other shapes, see "Transparency of Holes" in the gerber spec, 2024.05, page 56*
+G04 See https://github.com/MakerPnP/gerber-viewer/issues/11*
+%FSLAX26Y26*%
+%MOIN*%
+%LPD*%
+G01*
+G75*
+
+G04 The apertures from the issue*
+%ADD15C,0.039370*%
+%ADD19C,0.118110X0.094488*%
+
+G04 The other standard apertures, with the same hole*
+%ADD20R,0.150000X0.120000X0.094488*%
+%ADD21O,0.160000X0.120000X0.094488*%
+%ADD22P,0.150000X6X0X0.094488*%
+
+G04 The aperture from the issue, using a macro*
+%AMMacroRing*
+1,1,0.118110,0,0*
+1,0,0.094488,0,0*%
+%ADD23MacroRing*%
+
+%ADD24C,0.010000*%
+%ADD25R,0.080000X0.160000*%
+
+G04 --- Top row, using the commands from the issue, but with coordinates that are closer together ---*
+G04 The deprecated G54 prefix is used to select the apertures*
+
+G04 Left: only the ring*
+G04 Center: the ring, then the dot, this is the issue, the dot must be visible*
+G54D19*
+X0200000Y0600000D03*
+X0400000Y0600000D03*
+G54D15*
+X0400000Y0600000D03*
+
+G04 Right: the dot, then the ring, must look the same as the center*
+G54D15*
+X0600000Y0600000D03*
+G54D19*
+X0600000Y0600000D03*
+
+G04 --- Middle row, a rectangle, an obround and a polygon, each with a dot in the hole ---*
+D20*
+X0200000Y0400000D03*
+D21*
+X0400000Y0400000D03*
+D22*
+X0600000Y0400000D03*
+D15*
+X0200000Y0400000D03*
+X0400000Y0400000D03*
+X0600000Y0400000D03*
+
+G04 --- Bottom row ---*
+
+G04 Left: a ring that is made using a macro, with a dot, must look the same as the issue*
+D23*
+X0200000Y0200000D03*
+D15*
+X0200000Y0200000D03*
+
+G04 Center: a line that crosses a ring, must be visible in the hole*
+D19*
+X0400000Y0200000D03*
+D24*
+X0320000Y0200000D02*
+X0480000D01*
+
+G04 Right: a ring on top of a rectangle, the rectangle must be visible in the hole*
+D25*
+X0600000Y0200000D03*
+D19*
+X0600000Y0200000D03*
+
+M02*

@@ -397,6 +397,7 @@ enum DemoKind {
     Primary,
     PolarityRing,
     PolarityHoles,
+    ShapesInHoles,
     MirroringRotationScaling,
     ApertureBlockSimple,
     ApertureBlockNested,
@@ -483,6 +484,16 @@ impl DemoApp {
                 "Polarity - Holes",
                 include_str!("../assets/polarity-holes.gbr"),
                 Settings::image_settings(),
+            ),
+            Demo::new(
+                DemoKind::ShapesInHoles,
+                "Shapes in holes",
+                include_str!("../assets/shapes-in-holes.gbr"),
+                Settings {
+                    // the units of this file are inches
+                    marker_radius: 0.02,
+                    ..Settings::image_settings()
+                },
             ),
             Demo::new(
                 DemoKind::ApertureBlockSimple,
