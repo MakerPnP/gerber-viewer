@@ -409,6 +409,7 @@ enum DemoKind {
     RegionNonOverlappingContours,
     EasyEdaUnclosedRegionTest1,
     Arcs,
+    RectangularStrokes,
     MacroCenterLine,
     MacroVectorLine,
     MacroRoundedRectangle,
@@ -524,6 +525,12 @@ impl DemoApp {
                 "Arcs",
                 include_str!("../assets/arcs.gbr"),
                 Default::default(),
+            ),
+            Demo::new(
+                DemoKind::RectangularStrokes,
+                "Draws and arcs with rectangles",
+                include_str!("../assets/rectangular-strokes.gbr"),
+                Settings::image_settings(),
             ),
             Demo::new(
                 DemoKind::MacroCenterLine,

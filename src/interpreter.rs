@@ -18,7 +18,7 @@ use crate::layer::{
 use crate::macros::build_macro_primitives;
 use crate::objects::{
     ApertureTransformation, ArcGeometry, ArcStroke, Contour, ContourSegment, DrawStroke, FlashAperture,
-    GraphicalObject, ObjectShape, ObjectSource, ObjectTransform,
+    GraphicalObject, ObjectShape, ObjectSource, ObjectTransform, Pen,
 };
 use crate::types::Exposure;
 
@@ -47,13 +47,15 @@ pub(crate) fn build_objects(commands: &[Command]) -> Vec<GraphicalObject> {
 enum LocalAperture {
     /// Creates a single object when flashed.
     ///
-    /// * `stroke_width` is only available for the solid circle standard aperture.
+    /// * `pen` is only available for apertures that can be used to create draws and arcs.
     ///   Spec 2.3 "The solid circle standard aperture is the only aperture allowed for creating draw or arc objects.
     ///   Other standard apertures or macro apertures that fortuitously have a circular shape are not allowed."
+    ///   Spec 8.2.3 (deprecated) "This was only allowed with the solid rectangle standard aperture. Other standard
+    ///   apertures or macro apertures that fortuitously have a rectangular shape are not allowed."
     Flash {
         code: i32,
         aperture: Arc<FlashAperture>,
-        stroke_width: Option<f64>,
+        pen: Option<Pen>,
     },
     /// Creates multiple objects when flashed.
     Block(Arc<Vec<GraphicalObject>>),
@@ -82,7 +84,7 @@ fn collect_flash_apertures(commands: &[Command]) -> HashMap<i32, LocalAperture> 
 
         let mut hole_diameter = None;
         let mut macro_content_indexes = Vec::new();
-        let mut stroke_width = None;
+        let mut pen = None;
 
         let primitives = match aperture {
             Aperture::Macro(macro_name, args) => {
@@ -105,11 +107,16 @@ fn collect_flash_apertures(commands: &[Command]) -> HashMap<i32, LocalAperture> 
                 primitives
             }
             Aperture::Circle(circle) => {
-                stroke_width = Some(circle.diameter);
+                pen = Some(Pen::Circle {
+                    diameter: circle.diameter,
+                });
                 vec![build_circle_primitive(circle.diameter, circle.hole_diameter)]
             }
             Aperture::Rectangle(rect) => {
                 hole_diameter = rect.hole_diameter;
+                if hole_diameter.is_none() {
+                    pen = Some(Pen::rectangle(rect.x, rect.y));
+                }
                 vec![build_rectangle_primitive(rect.x, rect.y)]
             }
             Aperture::Obround(rect) => {
@@ -133,7 +140,7 @@ fn collect_flash_apertures(commands: &[Command]) -> HashMap<i32, LocalAperture> 
                 macro_content_indexes,
                 hole_diameter,
             }),
-            stroke_width,
+            pen,
         });
     }
 
@@ -451,12 +458,17 @@ impl Interpreter {
             return;
         }
 
-        let (code, width) = match &self.current_aperture {
+        let (code, pen) = match &self.current_aperture {
             Some(LocalAperture::Flash {
                 code,
-                stroke_width: Some(stroke_width),
+                pen: Some(pen),
                 ..
-            }) => (*code, stroke_width * self.transformation.scale),
+            }) => {
+                let transform = self
+                    .transformation
+                    .to_flash_transform(Point2::origin());
+                (*code, pen.transformed(&transform))
+            }
             Some(aperture) => {
                 warn!("Unsupported aperture for plotting. aperture: {:?}", aperture);
                 return;
@@ -471,11 +483,11 @@ impl Interpreter {
             (InterpolationMode::Linear, _) => ObjectShape::Draw(DrawStroke {
                 start,
                 end,
-                width,
+                pen,
             }),
             (_, Some(arc)) => ObjectShape::Arc(ArcStroke {
                 arc,
-                width,
+                pen,
             }),
             (_, None) => {
                 warn!("Circular plotting requires an offset");
@@ -535,7 +547,7 @@ impl Interpreter {
     }
 
     /// Spec 4.9.1 "As the current aperture does not affect regions, the mirror/rotate/scale parameters do not affect the
-    /// region either." The same applies to the path of draws and arcs, only their width is affected.
+    /// region either." The same applies to the path of draws and arcs, only their pen is affected.
     fn add_untransformed_object(&mut self, shape: ObjectShape, aperture_code: Option<i32>, index: usize) {
         let polarity = self.polarity;
         self.current_objects()

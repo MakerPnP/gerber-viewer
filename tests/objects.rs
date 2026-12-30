@@ -319,6 +319,44 @@ fn objects_in_blocks() {
     }
 }
 
+/// The width of a line depends on its direction
+#[rstest]
+#[case::horizontal("X10000000Y0D01*\n", 1.0)]
+#[case::vertical("X0Y10000000D01*\n", 3.0)]
+#[case::diagonal("X10000000Y10000000D01*\n", 2.0 * 2.0_f64.sqrt())]
+fn details_of_line_with_rectangle(#[case] draw: &str, #[case] expected_width: f64) {
+    let layer = build_layer(&format!("%ADD10R,3X1*%\nD10*\nX0Y0D02*\n{draw}"));
+    let object = &layer.objects()[0];
+
+    assert_eq!(object.kind(), ObjectKind::Line);
+    assert_eq!(object.aperture_code(), Some(10));
+    let ObjectDetails::Line {
+        width, ..
+    } = object.details()
+    else {
+        panic!("should be a line");
+    };
+    assert!((width - expected_width).abs() < 1e-9, "width: {width}");
+}
+
+#[test]
+fn details_of_arc_with_rectangle() {
+    let layer = build_layer("%ADD10R,3X4*%\nD10*\nG03*\nX10000000Y0D02*\nX0Y10000000I-10000000J0D01*\n");
+    let object = &layer.objects()[0];
+
+    assert_eq!(object.kind(), ObjectKind::Arc);
+    let ObjectDetails::Arc {
+        radius,
+        sweep_angle,
+        width,
+        ..
+    } = object.details()
+    else {
+        panic!("should be an arc");
+    };
+    assert_eq!((radius, sweep_angle, width), (10.0, 90.0, 5.0));
+}
+
 #[test]
 fn primitives_of_macros() {
     // the comment and the variable don't result in a primitive

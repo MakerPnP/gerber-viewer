@@ -88,7 +88,7 @@ The list of supported features will be improved as developer time permits, if yo
 ### Supported gerber features
 
 | Supported | Feature                              | Notes                               |
-|-----------|--------------------------------------|-------------------------------------|
+|------------|---------------------------------------|---------------------------------------------------------------|
 | ✅         | Plot/Move/Flash (D01/D02/D03)        |                                     |
 | ✅         | Regions                              |                                     |
 | ✅         | Aperture macros (AM)                 |                                     |
@@ -105,7 +105,8 @@ The list of supported features will be improved as developer time permits, if yo
 | ✅         | Moiré primitive                      | Deprecated since 2021, not supported by `gerber_parser` 0.5.0 |
 | ✅         | Linear plotting (G01)                |                                     |
 | ✅         | Circle apertures with holes          |                                     |
-| ✅         | Circular plotting (G02/G03)          | Currently only with circle aperture |
+| ✅         | Circular plotting (G02/G03)          |                                     |
+| ✅         | Plotting with rectangle apertures    | Deprecated since 2020               |
 | ✅         | Step-repeat blocks (SR)              |                                     |
 | ✅         | Block aperture (AB)                  | Including nesting                   |
 | ✅         | Mirroring/Rotation/Scaling (LM/LR/LS) |                                    |

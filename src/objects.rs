@@ -244,13 +244,13 @@ impl GraphicalObject {
         let transform = &self.transform;
         let mut bounding_box = BoundingBox::default();
 
-        let mut expand = |points: &[Point2<f64>], margin: f64| {
+        let mut expand = |points: &[Point2<f64>], margin: Vector2<f64>| {
             if points.is_empty() {
                 return;
             }
             let mut bounds = BoundingBox::from_points(points);
-            bounds.min -= Vector2::new(margin, margin);
-            bounds.max += Vector2::new(margin, margin);
+            bounds.min -= margin;
+            bounds.max += margin;
             bounding_box.expand(&bounds);
         };
 
@@ -264,31 +264,31 @@ impl GraphicalObject {
                             .transformed(transform)
                             .bounding_box()
                             .vertices(),
-                        0.0,
+                        Vector2::zeros(),
                     )
                 }),
             ObjectShape::Draw(draw) => {
                 let draw = draw.transformed(transform);
-                expand(&[draw.start, draw.end], draw.width / 2.0);
+                expand(&[draw.start, draw.end], draw.pen.extent());
             }
             ObjectShape::Arc(stroke) => {
                 let stroke = stroke.transformed(transform);
                 let arc = &stroke.arc;
                 let end = |angle: f64| Vector2::new(angle.cos(), angle.sin()) * arc.radius;
-                let sweep_angle = match arc.is_full_circle() {
-                    true => 2.0 * PI,
-                    false => arc.sweep_angle,
-                };
-                let points: Vec<_> = flatten_arc_interior(arc.radius, arc.start_angle, sweep_angle, curve_tolerance)
-                    .into_iter()
-                    .chain([end(arc.start_angle), end(arc.end_angle())])
-                    .map(|offset| arc.center + offset)
-                    .collect();
-                expand(&points, stroke.width / 2.0);
+                let points: Vec<_> =
+                    flatten_arc_interior(arc.radius, arc.start_angle, arc.turn_angle(), curve_tolerance)
+                        .into_iter()
+                        .chain([end(arc.start_angle), end(arc.end_angle())])
+                        .map(|offset| arc.center + offset)
+                        .collect();
+                expand(&points, stroke.pen.extent());
             }
-            ObjectShape::Region(contours) => contours
-                .iter()
-                .for_each(|contour| expand(&flatten_contour(&contour.transformed(transform), curve_tolerance), 0.0)),
+            ObjectShape::Region(contours) => contours.iter().for_each(|contour| {
+                expand(
+                    &flatten_contour(&contour.transformed(transform), curve_tolerance),
+                    Vector2::zeros(),
+                )
+            }),
         }
         bounding_box
     }
@@ -316,12 +316,96 @@ pub(crate) struct FlashAperture {
     pub hole_diameter: Option<f64>,
 }
 
-/// A straight line, stroked with a circle.
+/// The shape that's moved along a path to create a draw or an arc. It's never rotated to align it with the path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Pen {
+    Circle {
+        diameter: f64,
+    },
+    /// Both are from the center to the middle of a side, so that it can be rotated.
+    Rectangle {
+        half_width: Vector2<f64>,
+        half_height: Vector2<f64>,
+    },
+}
+
+impl Pen {
+    pub fn rectangle(width: f64, height: f64) -> Self {
+        Self::Rectangle {
+            half_width: Vector2::new(width / 2.0, 0.0),
+            half_height: Vector2::new(0.0, height / 2.0),
+        }
+    }
+
+    pub fn transformed(&self, transform: &ObjectTransform) -> Self {
+        match self {
+            Pen::Circle {
+                diameter,
+            } => Pen::Circle {
+                diameter: diameter * transform.scale(),
+            },
+            Pen::Rectangle {
+                half_width,
+                half_height,
+            } => Pen::Rectangle {
+                half_width: transform.linear * half_width,
+                half_height: transform.linear * half_height,
+            },
+        }
+    }
+
+    /// The maximum distance from the center, on each axis.
+    pub fn extent(&self) -> Vector2<f64> {
+        match self {
+            Pen::Circle {
+                diameter,
+            } => Vector2::new(diameter / 2.0, diameter / 2.0),
+            Pen::Rectangle {
+                half_width,
+                half_height,
+            } => half_width.abs() + half_height.abs(),
+        }
+    }
+
+    /// The width of a line, which depends on its direction when it's drawn using a rectangle.
+    pub fn line_width(&self, direction: Vector2<f64>) -> f64 {
+        let length = direction.x.hypot(direction.y);
+
+        match self {
+            Pen::Rectangle {
+                half_width,
+                half_height,
+            } if length > 0.0 => {
+                let across = Vector2::new(-direction.y, direction.x) / length;
+                2.0 * (half_width.dot(&across).abs() + half_height.dot(&across).abs())
+            }
+            _ => self.largest_width(),
+        }
+    }
+
+    /// The width of the widest line that can be drawn, i.e. the diameter, or the diagonal.
+    pub fn largest_width(&self) -> f64 {
+        match self {
+            Pen::Circle {
+                diameter,
+            } => *diameter,
+            Pen::Rectangle {
+                half_width,
+                half_height,
+            } => {
+                let diagonal = half_width + half_height;
+                2.0 * diagonal.x.hypot(diagonal.y)
+            }
+        }
+    }
+}
+
+/// A straight line.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DrawStroke {
     pub start: Point2<f64>,
     pub end: Point2<f64>,
-    pub width: f64,
+    pub pen: Pen,
 }
 
 impl DrawStroke {
@@ -329,23 +413,22 @@ impl DrawStroke {
         Self {
             start: transform.apply(self.start),
             end: transform.apply(self.end),
-            width: self.width * transform.scale(),
+            pen: self.pen.transformed(transform),
         }
     }
 }
 
-/// An arc, stroked with a circle.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ArcStroke {
     pub arc: ArcGeometry,
-    pub width: f64,
+    pub pen: Pen,
 }
 
 impl ArcStroke {
     pub fn transformed(&self, transform: &ObjectTransform) -> Self {
         Self {
             arc: self.arc.transformed(transform),
-            width: self.width * transform.scale(),
+            pen: self.pen.transformed(transform),
         }
     }
 }
@@ -417,6 +500,14 @@ impl ArcGeometry {
     /// Direction from the center to the end of the arc.
     pub fn end_angle(&self) -> f64 {
         self.start_angle + self.sweep_angle
+    }
+
+    /// The sweep angle, but never 0.0 for a full circle.
+    pub fn turn_angle(&self) -> f64 {
+        match self.is_full_circle() {
+            true => (2.0 * PI).copysign(self.sweep_angle),
+            false => self.sweep_angle,
+        }
     }
 
     /// Spec 4.7.2 "When start point and end point coincide the result is a full 360° arc"

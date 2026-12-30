@@ -124,6 +124,7 @@ pub enum ObjectDetails {
     Line {
         start: Point2<f64>,
         end: Point2<f64>,
+        /// Perpendicular to the line. When it's drawn using a rectangular aperture this depends on the direction of the line.
         width: f64,
     },
     Arc {
@@ -133,6 +134,7 @@ pub enum ObjectDetails {
         radius: f64,
         /// in degrees, positive = counter-clockwise. +/-360 = full circle
         sweep_angle: f64,
+        /// When it's drawn using a rectangular aperture the width isn't constant, this is the diagonal of the aperture.
         width: f64,
     },
     Region {
@@ -238,7 +240,9 @@ impl GerberObject {
                 ObjectDetails::Line {
                     start: draw.start,
                     end: draw.end,
-                    width: draw.width,
+                    width: draw
+                        .pen
+                        .line_width(draw.end - draw.start),
                 }
             }
             ObjectShape::Arc(stroke) => {
@@ -251,11 +255,8 @@ impl GerberObject {
                     end: position(arc.end_angle()),
                     center: arc.center,
                     radius: arc.radius,
-                    sweep_angle: match arc.is_full_circle() {
-                        true => 360.0_f64.copysign(arc.sweep_angle),
-                        false => arc.sweep_angle.to_degrees(),
-                    },
-                    width: stroke.width,
+                    sweep_angle: arc.turn_angle().to_degrees(),
+                    width: stroke.pen.largest_width(),
                 }
             }
             ObjectShape::Region(contours) => ObjectDetails::Region {

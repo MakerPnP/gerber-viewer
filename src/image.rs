@@ -23,7 +23,8 @@ use crate::geometry::{BoundingBox, flatten_arc_interior, flatten_circle, flatten
 use crate::image_mesh::{ImageMesh, MeshOptions};
 use crate::layer::{GerberPrimitive, MoireGerberPrimitive, ThermalGerberPrimitive, WithBoundingBox};
 use crate::objects::{
-    ArcStroke, ContourSegment, DrawStroke, FlashAperture, GraphicalObject, ObjectShape, ObjectTransform,
+    ArcGeometry, ArcStroke, ContourSegment, DrawStroke, FlashAperture, GraphicalObject, ObjectShape, ObjectTransform,
+    Pen,
 };
 use crate::types::Exposure;
 
@@ -361,8 +362,8 @@ fn object_extent(object: &GraphicalObject) -> f64 {
                         .map(distance)
                 }),
         ),
-        ObjectShape::Draw(draw) => largest([draw.start, draw.end].map(distance)) + draw.width,
-        ObjectShape::Arc(stroke) => distance(stroke.arc.center) + stroke.arc.radius + stroke.width,
+        ObjectShape::Draw(draw) => largest([draw.start, draw.end].map(distance)) + draw.pen.largest_width(),
+        ObjectShape::Arc(stroke) => distance(stroke.arc.center) + stroke.arc.radius + stroke.pen.largest_width(),
         ObjectShape::Region(contours) => largest(contours.iter().flat_map(|contour| {
             contour
                 .segments
@@ -483,7 +484,7 @@ impl PathSegment {
     }
 }
 
-/// Returns true if `b` continues where `a` ended, using the same pen.
+/// Returns true if `b` continues where `a` ended, using the same circular pen.
 fn is_connected(a: &GraphicalObject, b: &GraphicalObject, grid: &Grid) -> bool {
     let (ObjectShape::Draw(draw_a), ObjectShape::Draw(draw_b)) = (&a.shape, &b.shape) else {
         return false;
@@ -491,7 +492,10 @@ fn is_connected(a: &GraphicalObject, b: &GraphicalObject, grid: &Grid) -> bool {
     let draw_a = draw_a.transformed(&a.transform);
     let draw_b = draw_b.transformed(&b.transform);
 
-    a.polarity == b.polarity && draw_a.width == draw_b.width && grid.snap(draw_a.end) == grid.snap(draw_b.start)
+    matches!(draw_a.pen, Pen::Circle { .. })
+        && a.polarity == b.polarity
+        && draw_a.pen == draw_b.pen
+        && grid.snap(draw_a.end) == grid.snap(draw_b.start)
 }
 
 /// Creates images of individual objects, using the same process and precision that's used to create the final image.
@@ -577,18 +581,53 @@ impl ObjectTracer {
                     })
                     .collect()
             }
-            ObjectShape::Draw(_) => {
-                let draws = connected
-                    .iter()
-                    .filter_map(|object| match &object.shape {
-                        ObjectShape::Draw(draw) => Some(draw.transformed(&object.transform)),
-                        _ => None,
-                    });
-                self.trace_draws(draws)
-                    .into_iter()
-                    .collect()
+            ObjectShape::Draw(draw) => {
+                let draw = draw.transformed(transform);
+                match draw.pen {
+                    Pen::Circle {
+                        diameter,
+                    } => {
+                        let draws = connected
+                            .iter()
+                            .filter_map(|object| match &object.shape {
+                                ObjectShape::Draw(draw) => Some(draw.transformed(&object.transform)),
+                                _ => None,
+                            });
+                        self.trace_draws(draws, diameter)
+                            .into_iter()
+                            .collect()
+                    }
+                    Pen::Rectangle {
+                        half_width,
+                        half_height,
+                    } => {
+                        let path = [draw.start, draw.end].map(|point| self.grid.snap(point));
+                        self.trace_swept_rectangle(&path, half_width, half_height)
+                    }
+                }
             }
-            ObjectShape::Arc(arc) => self.trace_arc(&arc.transformed(transform)),
+            ObjectShape::Arc(stroke) => {
+                let ArcStroke {
+                    arc,
+                    pen,
+                } = stroke.transformed(transform);
+                match pen {
+                    Pen::Circle {
+                        diameter,
+                    } => self.trace_arc(&arc, diameter),
+                    Pen::Rectangle {
+                        half_width,
+                        half_height,
+                    } => {
+                        let path: Vec<_> = self
+                            .flatten_arc(arc.radius, arc.start_angle, arc.turn_angle())
+                            .into_iter()
+                            .map(self.offset_from(arc.center))
+                            .collect();
+                        self.trace_swept_rectangle(&path, half_width, half_height)
+                    }
+                }
+            }
             ObjectShape::Region(contours) => contours
                 .iter()
                 .flat_map(|contour| {
@@ -774,14 +813,14 @@ impl ObjectTracer {
             .collect()
     }
 
-    /// Each draw must start where the previous one ended, and have the same width.
+    /// Each draw must start where the previous one ended, and use a circular pen with the same diameter.
     ///
     /// Creating a single outline, instead of one for each draw, results in far fewer edges to combine: files can contain
     /// curves, and copper pours, that consist of many thousands of tiny draws.
-    fn trace_draws(&self, draws: impl IntoIterator<Item = DrawStroke>) -> Option<GridContour> {
+    fn trace_draws(&self, draws: impl IntoIterator<Item = DrawStroke>, diameter: f64) -> Option<GridContour> {
         let mut draws = draws.into_iter();
         let first = draws.next()?;
-        let radius = first.width / 2.0;
+        let radius = diameter / 2.0;
         if radius <= 0.0 {
             return None;
         }
@@ -845,17 +884,38 @@ impl ObjectTracer {
         contour
     }
 
-    fn trace_arc(&self, stroke: &ArcStroke) -> Vec<GridContour> {
-        let ArcStroke {
-            arc,
-            width,
-        } = stroke;
+    /// Everything that's covered when a rectangle is moved along a path. Creates an overlapping contour for each segment.
+    ///
+    /// Spec 8.2.3 "The rectangle is not automatically rotated to align with the line being stroked."
+    fn trace_swept_rectangle(
+        &self,
+        path: &[GridPoint],
+        half_width: Vector2<f64>,
+        half_height: Vector2<f64>,
+    ) -> Vec<GridContour> {
+        // Offsets are snapped separately, so that the contours have identical vertices where they meet.
+        let corner = half_width + half_height;
+        let adjacent_corner = half_width - half_height;
+        let corners =
+            [corner, adjacent_corner, -corner, -adjacent_corner].map(|offset| self.grid.snap(Point2::from(offset)));
 
-        if *width <= 0.0 {
+        path.windows(2)
+            .filter_map(|segment| {
+                let vertices = segment
+                    .iter()
+                    .flat_map(|center| corners.map(|corner| add(*center, corner)))
+                    .collect();
+                convex_hull(vertices)
+            })
+            .collect()
+    }
+
+    fn trace_arc(&self, arc: &ArcGeometry, width: f64) -> Vec<GridContour> {
+        if width <= 0.0 {
             return vec![];
         }
         if arc.is_full_circle() {
-            return self.trace_ring(arc.center, arc.radius, *width);
+            return self.trace_ring(arc.center, arc.radius, width);
         }
 
         // Everything between the start and end angles, which is within `half_width` of the arc.
@@ -932,6 +992,39 @@ fn is_rounding_error(hole: &GridContour) -> bool {
     (double_area.abs() as f64) < MIN_WIDTH * perimeter
 }
 
+/// The vertices of the result are counter-clockwise. Returns `None` if there's no area.
+fn convex_hull(mut points: Vec<GridPoint>) -> Option<GridContour> {
+    fn is_left_turn(a: GridPoint, b: GridPoint, c: GridPoint) -> bool {
+        let cross = |ux: i64, uy: i64, vx: i64, vy: i64| ux as i128 * vy as i128 - uy as i128 * vx as i128;
+        cross(
+            b.x as i64 - a.x as i64,
+            b.y as i64 - a.y as i64,
+            c.x as i64 - b.x as i64,
+            c.y as i64 - b.y as i64,
+        ) > 0
+    }
+    // From one end to the other, excluding the last point.
+    fn half_hull(points: impl Iterator<Item = GridPoint>) -> GridContour {
+        let mut hull = GridContour::new();
+        for point in points {
+            while hull.len() >= 2 && !is_left_turn(hull[hull.len() - 2], hull[hull.len() - 1], point) {
+                hull.pop();
+            }
+            hull.push(point);
+        }
+        hull.pop();
+        hull
+    }
+
+    points.sort_unstable_by_key(|point| (point.x, point.y));
+    points.dedup();
+
+    let mut hull = half_hull(points.iter().copied());
+    hull.extend(half_hull(points.iter().rev().copied()));
+
+    (hull.len() >= 3).then_some(hull)
+}
+
 /// Returns `None` if the contour doesn't have an area.
 fn counter_clockwise(mut contour: GridContour) -> Option<GridContour> {
     let mut previous = contour.last()?;
@@ -989,7 +1082,9 @@ mod path_tests {
             .map(|points| DrawStroke {
                 start: Point2::new(points[0].0, points[0].1),
                 end: Point2::new(points[1].0, points[1].1),
-                width,
+                pen: Pen::Circle {
+                    diameter: width,
+                },
             })
             .collect();
 
@@ -1000,14 +1095,14 @@ mod path_tests {
         };
         let joined = develop(
             tracer
-                .trace_draws(draws.iter().copied())
+                .trace_draws(draws.iter().copied(), width)
                 .into_iter()
                 .collect(),
         );
         let separate = develop(
             draws
                 .iter()
-                .filter_map(|draw| tracer.trace_draws([*draw]))
+                .filter_map(|draw| tracer.trace_draws([*draw], width))
                 .collect(),
         );
 
@@ -1137,19 +1232,82 @@ mod painters_algorithm_tests {
 
     use super::*;
     use crate::interpreter::{build_objects, find_unit};
-    use crate::objects::ArcGeometry;
 
     fn distance(a: Point2<f64>, b: Point2<f64>) -> f64 {
         (a.x - b.x).hypot(a.y - b.y)
     }
 
     fn arc_covers(arc: &ArcGeometry, half_width: f64, point: Point2<f64>) -> bool {
-        if (distance(arc.center, point) - arc.radius).abs() > half_width {
-            return false;
-        }
+        (distance(arc.center, point) - arc.radius).abs() <= half_width && is_in_sector(arc, point)
+    }
+
+    /// Between the start and end of the arc, as seen from its center.
+    fn is_in_sector(arc: &ArcGeometry, point: Point2<f64>) -> bool {
         let angle = (point.y - arc.center.y).atan2(point.x - arc.center.x);
         let turned = (angle - arc.start_angle) * arc.sweep_angle.signum();
         arc.is_full_circle() || turned.rem_euclid(std::f64::consts::TAU) <= arc.sweep_angle.abs()
+    }
+
+    /// Converts to coordinates where the sides of the rectangle are at -1 and 1.
+    fn to_rectangle(offset: Vector2<f64>, half_width: Vector2<f64>, half_height: Vector2<f64>) -> Vector2<f64> {
+        Vector2::new(
+            offset.dot(&half_width) / half_width.dot(&half_width),
+            offset.dot(&half_height) / half_height.dot(&half_height),
+        )
+    }
+
+    /// Returns true if any part of the line, from `start` to `start + direction`, is in a rectangle around 0,0.
+    fn line_reaches_rectangle(start: Vector2<f64>, direction: Vector2<f64>) -> bool {
+        let (mut first, mut last) = (0.0_f64, 1.0_f64);
+        for (start, direction) in [(start.x, direction.x), (start.y, direction.y)] {
+            if direction == 0.0 {
+                if start.abs() > 1.0 {
+                    return false;
+                }
+                continue;
+            }
+            let (a, b) = ((-1.0 - start) / direction, (1.0 - start) / direction);
+            first = first.max(a.min(b));
+            last = last.min(a.max(b));
+        }
+        first <= last
+    }
+
+    /// The rectangle is symmetrical, so it covers the point from a position on the arc if, and only if, the arc crosses a
+    /// rectangle around the point.
+    fn arc_reaches_rectangle(
+        arc: &ArcGeometry,
+        point: Point2<f64>,
+        half_width: Vector2<f64>,
+        half_height: Vector2<f64>,
+    ) -> bool {
+        // either one end is in the rectangle
+        let starts_inside = {
+            let start = arc.center + Vector2::new(arc.start_angle.cos(), arc.start_angle.sin()) * arc.radius;
+            let offset = to_rectangle(start - point, half_width, half_height);
+            offset.x.abs().max(offset.y.abs()) <= 1.0
+        };
+        // or it crosses one of the sides
+        let crosses_side = |middle: Vector2<f64>, half_side: Vector2<f64>| {
+            let from_center = point + middle - arc.center;
+            // solve |from_center + half_side * t| = radius
+            let a = half_side.dot(&half_side);
+            let b = 2.0 * from_center.dot(&half_side);
+            let c = from_center.dot(&from_center) - arc.radius * arc.radius;
+            let discriminant = b * b - 4.0 * a * c;
+
+            discriminant >= 0.0
+                && [-1.0, 1.0].into_iter().any(|sign| {
+                    let t = (-b + sign * discriminant.sqrt()) / (2.0 * a);
+                    t.abs() <= 1.0 && is_in_sector(arc, point + middle + half_side * t)
+                })
+        };
+
+        starts_inside
+            || crosses_side(half_width, half_height)
+            || crosses_side(-half_width, half_height)
+            || crosses_side(half_height, half_width)
+            || crosses_side(-half_height, half_width)
     }
 
     fn primitive_covers(primitive: &GerberPrimitive, point: Point2<f64>) -> bool {
@@ -1207,21 +1365,43 @@ mod painters_algorithm_tests {
             }
             ObjectShape::Draw(draw) => {
                 let direction = draw.end - draw.start;
+                let diameter = match draw.pen {
+                    Pen::Circle {
+                        diameter,
+                    } => diameter,
+                    Pen::Rectangle {
+                        half_width,
+                        half_height,
+                    } => {
+                        let start = to_rectangle(point - draw.start, half_width, half_height);
+                        let direction = to_rectangle(direction, half_width, half_height);
+                        return line_reaches_rectangle(start, -direction);
+                    }
+                };
                 let length_squared = direction.dot(&direction);
                 let progress = match length_squared > 0.0 {
                     true => ((point - draw.start).dot(&direction) / length_squared).clamp(0.0, 1.0),
                     false => 0.0,
                 };
-                draw.width > 0.0 && distance(draw.start + direction * progress, point) <= draw.width / 2.0
+                diameter > 0.0 && distance(draw.start + direction * progress, point) <= diameter / 2.0
             }
             ObjectShape::Arc(stroke) => {
-                let half_width = stroke.width / 2.0;
                 let arc = &stroke.arc;
+                let diameter = match stroke.pen {
+                    Pen::Circle {
+                        diameter,
+                    } => diameter,
+                    Pen::Rectangle {
+                        half_width,
+                        half_height,
+                    } => return arc_reaches_rectangle(arc, point, half_width, half_height),
+                };
+                let half_width = diameter / 2.0;
                 let is_near_end = |angle: f64| {
                     let end = arc.center + Vector2::new(angle.cos(), angle.sin()) * arc.radius;
                     distance(end, point) <= half_width
                 };
-                stroke.width > 0.0
+                diameter > 0.0
                     && (arc_covers(arc, half_width, point)
                         || is_near_end(arc.start_angle)
                         || is_near_end(arc.end_angle()))
@@ -1248,8 +1428,8 @@ mod painters_algorithm_tests {
                     .collect(),
                 0.0,
             ),
-            ObjectShape::Draw(draw) => (vec![draw.start, draw.end], draw.width),
-            ObjectShape::Arc(stroke) => (vec![stroke.arc.center], stroke.arc.radius + stroke.width),
+            ObjectShape::Draw(draw) => (vec![draw.start, draw.end], draw.pen.largest_width()),
+            ObjectShape::Arc(stroke) => (vec![stroke.arc.center], stroke.arc.radius + stroke.pen.largest_width()),
             ObjectShape::Region(contours) => (
                 contours
                     .iter()

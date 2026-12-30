@@ -18,6 +18,7 @@ Possible log types:
 - [added] Added `GerberLayer::prepare_for_rendering`, so that the UI isn't blocked when a layer is first rendered.
 - [added] Added `GerberLayer::with_image_options`, to specify the tolerance used when curves are converted to lines.
 - [added] Support for object mirroring, rotation and scaling (LM, LR, LS).
+- [added] Support for draws and arcs with rectangle apertures (deprecated).
 - [added] Support for thermal macro primitives.
 - [added] Support for the deprecated moiré macro primitive. `gerber_parser` 0.5.0 doesn't support it, so it can only be used
   when commands are created using `gerber_types`.

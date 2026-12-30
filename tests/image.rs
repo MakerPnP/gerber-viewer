@@ -815,6 +815,183 @@ fn invalid_moires_are_ignored(#[case] parameters: MoireParameters) {
 }
 
 //
+// Draws and arcs with rectangular apertures, spec 8.2.3
+//
+
+/// "If the rectangle aperture is aligned with the line being stroked the result is a draw with line endings which have right
+/// angles"
+#[rstest]
+#[case::horizontal("X10000000Y0D01*\n", (-1.0, -0.5), (11.0, 0.5))]
+#[case::horizontal_reversed("X-10000000Y0D01*\n", (-11.0, -0.5), (1.0, 0.5))]
+#[case::vertical("X0Y10000000D01*\n", (-1.0, -0.5), (1.0, 10.5))]
+// the result is the same as a flash
+#[case::zero_length("X0Y0D01*\n", (-1.0, -0.5), (1.0, 0.5))]
+fn draw_aligned_with_rectangle(#[case] draw: &str, #[case] min: (f64, f64), #[case] max: (f64, f64)) {
+    let layer = build_layer(&format!("%ADD10R,2X1*%\nD10*\nX0Y0D02*\n{draw}"));
+    let image = layer.image();
+
+    assert_eq!(image.shapes().len(), 1);
+    assert_eq!(image.shapes()[0].outer().len(), 4);
+    assert_bounding_box(image.bounding_box(), min, max);
+    assert_bounding_box(layer.objects()[0].bounding_box(), min, max);
+    assert_area(image, (max.0 - min.0) * (max.1 - min.1));
+}
+
+/// "The rectangle is not automatically rotated to align with the line being stroked."
+#[rstest]
+#[case::up(5.0)]
+#[case::down(-5.0)]
+fn draw_not_aligned_with_rectangle(#[case] end_y: f64) {
+    let layer = build_layer(&format!(
+        "%ADD10R,4X3*%\nD10*\nX0Y0D02*\nX12000000Y{}D01*\n",
+        (end_y * 1e6) as i32
+    ));
+    let image = layer.image();
+
+    assert_eq!(image.shapes().len(), 1);
+    assert_eq!(image.shapes()[0].outer().len(), 6);
+    // the rectangle, moved horizontally and vertically.
+    assert_area(image, 4.0 * 3.0 + 12.0 * 3.0 + 5.0 * 4.0);
+    assert_bounding_box(
+        image.bounding_box(),
+        (-2.0, end_y.min(0.0) - 1.5),
+        (14.0, end_y.max(0.0) + 1.5),
+    );
+    // between the corners of both rectangles, and next to it.
+    let up = end_y.signum();
+    assert_points(
+        image,
+        &[
+            (8.0, 1.05 * up),
+            (4.0, 3.95 * up),
+            (-1.95, -1.45 * up),
+            (13.95, 6.45 * up),
+        ],
+        &[(8.0, 0.95 * up), (4.0, 4.05 * up), (13.95, 3.4 * up), (-1.95, 1.6 * up)],
+    );
+}
+
+/// Spec 4.9.1 "The apertures are mirrored/rotated/scaled around the flash point according to the transformation parameters
+/// and then used as such in flashes, draws and arcs."
+#[rstest]
+#[case::rotated("%LR90*%\n", (-0.5, -2.0), (10.5, 2.0), 11.0 * 4.0)]
+#[case::scaled("%LS2*%\n", (-4.0, -1.0), (14.0, 1.0), 18.0 * 2.0)]
+#[case::rotated_and_scaled("%LR-90*%\n%LS0.5*%\n", (-0.25, -1.0), (10.25, 1.0), 10.5 * 2.0)]
+#[case::diagonal("%LR45*%\n", (-1.767767, -1.767767), (11.767767, 1.767767), 4.0 + 10.0 * 3.535534)]
+#[case::diagonal_mirrored("%LMX*%\n%LR45*%\n", (-1.767767, -1.767767), (11.767767, 1.767767), 4.0 + 10.0 * 3.535534)]
+fn draw_with_transformed_rectangle(
+    #[case] commands: &str,
+    #[case] min: (f64, f64),
+    #[case] max: (f64, f64),
+    #[case] area: f64,
+) {
+    let layer = build_layer(&format!("%ADD10R,4X1*%\nD10*\n{commands}X0Y0D02*\nX10000000Y0D01*\n"));
+
+    assert_bounding_box(layer.image().bounding_box(), min, max);
+    assert_bounding_box(layer.objects()[0].bounding_box(), min, max);
+    assert_area(layer.image(), area);
+}
+
+#[test]
+fn draw_with_rectangle_in_a_block() {
+    // the path, and the rectangle, are rotated and scaled.
+    let image = build_image(
+        "%ADD10R,4X1*%\n%ABD12*%\nD10*\nX0Y0D02*\nX10000000Y0D01*\n%AB*%\nD12*\n%LR90*%\n%LS2*%\nX5000000Y5000000D03*\n",
+    );
+
+    assert_bounding_box(image.bounding_box(), (4.0, 1.0), (6.0, 29.0));
+    assert_area(&image, 2.0 * 28.0);
+}
+
+#[test]
+fn clear_draw_with_rectangle() {
+    let image =
+        build_image("%ADD10R,20X20*%\n%ADD11R,2X2*%\nD10*\nX0Y0D03*\n%LPC*%\nD11*\nX-5000000Y0D02*\nX5000000Y0D01*\n");
+
+    assert_eq!(image.shapes()[0].holes().len(), 1);
+    assert_area(&image, 400.0 - 12.0 * 2.0);
+}
+
+#[rstest]
+#[case::counter_clockwise("G03*\n")]
+#[case::clockwise("G02*\n")]
+fn full_circle_with_rectangle(#[case] direction: &str) {
+    let layer = build_layer(&format!(
+        "%ADD10R,2X2*%\nD10*\n{direction}X10000000Y0D02*\nX10000000Y0I-10000000J0D01*\n"
+    ));
+    let image = layer.image();
+
+    assert_eq!(image.shapes().len(), 1);
+    assert_eq!(image.shapes()[0].holes().len(), 1);
+    // The outer contour is a square with rounded corners. The square covers everything, except for the positions where all
+    // of its corners are inside of the circle, which has the same area as a thermal without an inner diameter.
+    let hole_area = thermal_area(20.0, 0.0, 2.0);
+    assert_area(image, PI * 100.0 + 2.0 * 10.0 * (2.0 + 2.0) + 4.0 - hole_area);
+    assert_bounding_box(image.bounding_box(), (-11.0, -11.0), (11.0, 11.0));
+    assert_bounding_box(layer.objects()[0].bounding_box(), (-11.0, -11.0), (11.0, 11.0));
+    let diagonal = 10.0 * 0.5_f64.sqrt();
+    assert_points(
+        image,
+        &[
+            (9.05, 0.0),
+            (diagonal + 0.95, diagonal + 0.95),
+            (diagonal - 0.95, diagonal - 0.95),
+        ],
+        &[
+            (8.9, 0.0),
+            (diagonal + 1.05, diagonal + 1.05),
+            (diagonal - 1.05, diagonal - 1.05),
+        ],
+    );
+}
+
+/// The rectangle always covers the center of the arc, so there's no hole.
+#[test]
+fn full_circle_with_a_rectangle_that_is_larger_than_the_circle() {
+    let image = build_image("%ADD10R,6X4*%\nD10*\nG03*\nX1000000Y0D02*\nX1000000Y0I-1000000J0D01*\n");
+
+    assert!(image.shapes()[0].holes().is_empty());
+    assert_area(&image, PI + 2.0 * (6.0 + 4.0) + 24.0);
+    assert_bounding_box(image.bounding_box(), (-4.0, -3.0), (4.0, 3.0));
+}
+
+#[test]
+fn arc_with_rectangle() {
+    let layer = build_layer("%ADD10R,2X1*%\nD10*\nG03*\nX10000000Y0D02*\nX0Y10000000I-10000000J0D01*\n");
+
+    assert_eq!(layer.image().shapes().len(), 1);
+    // the ends are not rotated
+    assert_bounding_box(layer.image().bounding_box(), (-1.0, -0.5), (11.0, 10.5));
+    assert_bounding_box(layer.objects()[0].bounding_box(), (-1.0, -0.5), (11.0, 10.5));
+    assert_points(
+        layer.image(),
+        &[
+            (10.95, -0.45),
+            (9.05, -0.45),
+            (-0.95, 10.45),
+            (-0.95, 9.55),
+            (7.07, 7.07),
+        ],
+        &[(8.9, -0.45), (-0.95, 9.45), (0.0, 0.0), (-7.07, 7.07)],
+    );
+}
+
+/// "This was only allowed with the solid rectangle standard aperture. Other standard apertures or macro apertures that
+/// fortuitously have a rectangular shape are not allowed."
+#[rstest]
+#[case::rectangle_with_hole("%ADD10R,2X1X0.5*%\n")]
+#[case::obround("%ADD10O,2X1*%\n")]
+#[case::polygon("%ADD10P,2X4X45*%\n")]
+#[case::macro_aperture("%AMBOX*\n21,1,2,1,0,0,0*%\n%ADD10BOX*%\n")]
+fn draws_with_unsupported_apertures_are_ignored(#[case] aperture: &str) {
+    let image = build_image(&format!(
+        "{aperture}D10*\nX0Y0D02*\nX10000000Y0D01*\nG03*\nX0Y10000000I-10000000J0D01*\n"
+    ));
+
+    assert!(image.is_empty());
+}
+
+//
 // Blocks
 //
 
