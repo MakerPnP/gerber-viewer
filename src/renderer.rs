@@ -10,6 +10,9 @@ use crate::{GerberImage, GerberLayer, GerberObject, ViewState};
 /// When drawing contours, vertices that are closer together than this are skipped. In points.
 const MIN_CONTOUR_SEGMENT_LENGTH: f32 = 0.5;
 
+/// Length of the segment that replaces a sharp corner of a contour, see [`cut_off_sharp_corners`]. In points.
+const MIN_CORNER_LENGTH: f32 = 0.01;
+
 #[derive(Debug, Clone)]
 pub struct RenderConfiguration {
     /// Draws the contours of the final image as lines, instead of filling the areas.
@@ -148,7 +151,7 @@ impl<'a> GerberRenderer<'a> {
                 .iter()
                 .flat_map(|shape| shape.contours())
                 .filter_map(|contour| {
-                    let points = self.simplify_contour(contour);
+                    let points = cut_off_sharp_corners(&self.simplify_contour(contour));
                     Rect::from_points(&points)
                         .intersects(clip_rect)
                         .then(|| Shape::closed_line(points, stroke))
@@ -168,8 +171,53 @@ impl<'a> GerberRenderer<'a> {
                 points.push(point);
             }
         }
+
+        // The contour is closed, so the last vertex is followed by the first one
+        while points.len() > 2 && points[0].distance_sq(points[points.len() - 1]) < MIN_CONTOUR_SEGMENT_LENGTH.powi(2) {
+            points.pop();
+        }
         points
     }
+}
+
+/// `egui` extends the corners of closed lines until the edges of the line meet, without a limit. When a line almost
+/// doubles back that's far away from the corner, and when it does exactly that, there's no such point at all.
+///
+/// Replaces every corner that's sharper than a right angle with two corners that each have half of the angle, which are
+/// so close together that the difference isn't visible. `egui` does the same, but only for lines that are not closed.
+///
+/// Consecutive points must not be the same.
+fn cut_off_sharp_corners(points: &[Pos2]) -> Vec<Pos2> {
+    let count = points.len();
+    let mut result = Vec::with_capacity(count);
+
+    for (index, &point) in points.iter().enumerate() {
+        let incoming = (point - points[(index + count - 1) % count]).normalized();
+        let outgoing = (points[(index + 1) % count] - point).normalized();
+
+        if incoming.dot(outgoing) >= 0.0 {
+            result.push(point);
+            continue;
+        }
+
+        // Not calculated from the sum of the directions, which is close to zero when the line doubles back.
+        let towards_outgoing = match incoming.rot90().dot(outgoing) >= 0.0 {
+            true => incoming.rot90(),
+            false => -incoming.rot90(),
+        };
+        let half_angle = incoming
+            .dot(outgoing)
+            .clamp(-1.0, 1.0)
+            .acos()
+            / 2.0;
+        let direction = incoming * half_angle.cos() + towards_outgoing * half_angle.sin();
+
+        // The precision of the coordinates is lower when they're far outside of the viewport
+        let length = (point.x.abs().max(point.y.abs()) * 1e-6).max(MIN_CORNER_LENGTH);
+        result.push(point - direction * (length / 2.0));
+        result.push(point + direction * (length / 2.0));
+    }
+    result
 }
 
 /// Converts between gerber and screen coordinates.
@@ -427,6 +475,99 @@ mod image_tests {
         // the areas are not filled
         assert_eq!(color_at(4.03, 0.02), None);
         assert_eq!(color_at(0.01, 0.02), None);
+    }
+
+    #[rstest]
+    #[case::right_angle([1.0, 1.0], 3)]
+    #[case::sharp_left([0.5, 0.2], 4)]
+    #[case::sharp_right([0.5, -0.2], 4)]
+    #[case::doubles_back([0.5, 0.0], 4)]
+    fn test_sharp_corners(#[case] end: [f32; 2], #[case] expected_minimum: usize) {
+        // near to, and far from, the viewport
+        for (scale, tolerance) in [(1.0, 0.01), (300.0, 0.01), (1_000_000.0, 2.0)] {
+            let points = [[0.0, 0.0], [1.0, 0.0], end].map(|[x, y]| Pos2::new(x, y) * scale);
+
+            let result = cut_off_sharp_corners(&points);
+
+            assert!(result.len() >= expected_minimum, "{result:?}");
+            for (index, point) in result.iter().enumerate() {
+                assert!(
+                    points
+                        .iter()
+                        .any(|corner| corner.distance(*point) <= tolerance),
+                    "{result:?}"
+                );
+
+                // a little more than a right angle is allowed, since coordinates are rounded
+                let incoming = *point - result[(index + result.len() - 1) % result.len()];
+                let outgoing = result[(index + 1) % result.len()] - *point;
+                assert!(
+                    incoming
+                        .normalized()
+                        .dot(outgoing.normalized())
+                        > -0.2,
+                    "{result:?}"
+                );
+            }
+        }
+    }
+
+    /// `egui` doesn't limit how far the corners of closed lines stick out, which made spikes when contours doubled back.
+    #[rstest]
+    // thinner than the minimum length of a segment, so the contour is reduced to a line that doubles back.
+    #[case::thin_rectangle("%ADD10R,10X0.02*%\n%ADD11R,0.02X10*%\nD10*\nX0Y0D03*\nD11*\nX20000000Y0D03*\n")]
+    // a needle, the tip is sharp regardless of the zoom level.
+    #[case::needle("G36*\nX0Y0D02*\nX10000000Y100000D01*\nX0Y200000D01*\nX0Y0D01*\nG37*\n")]
+    fn test_contours_do_not_have_spikes(#[case] commands: &str, #[values(0.3, 1.0, 5.0, 19.7, 150.0)] scale: f32) {
+        let layer = build_layer(&format!("%FSLAX26Y26*%\n%MOMM*%\n%LR30*%\nG01*\n{commands}M02*\n"));
+
+        assert_contours_do_not_have_spikes(&layer, scale);
+    }
+
+    #[rstest]
+    fn test_contours_of_demo_do_not_have_spikes(#[values(0.2, 0.5, 1.0, 2.0, 5.0)] scale: f32) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("demo/assets/demo.gbr");
+        let source = std::fs::read_to_string(path).unwrap();
+
+        assert_contours_do_not_have_spikes(&build_layer(&source), scale);
+    }
+
+    fn assert_contours_do_not_have_spikes(layer: &GerberLayer, scale: f32) {
+        let configuration = RenderConfiguration {
+            show_contours: true,
+            ..RenderConfiguration::default()
+        };
+        let view = ViewState {
+            scale,
+            ..view()
+        };
+        let renderer = GerberRenderer::new(&configuration, view, &GerberTransform::default(), layer);
+        let bounding_box = layer.bounding_box();
+        // the line is centered on the contour, with smoothed edges.
+        let expected = Rect::from_two_pos(
+            renderer.gerber_to_screen_coordinates(&bounding_box.min),
+            renderer.gerber_to_screen_coordinates(&bounding_box.max),
+        )
+        .expand((configuration.contour_width + 1.0) * 1.5);
+
+        let primitives = paint(&renderer);
+
+        let mut vertex_count = 0;
+        for primitive in &primitives {
+            let Primitive::Mesh(mesh) = &primitive.primitive else {
+                continue;
+            };
+            for vertex in &mesh.vertices {
+                assert!(
+                    expected.contains(vertex.pos),
+                    "vertex: {}, expected: {}",
+                    vertex.pos,
+                    expected
+                );
+                vertex_count += 1;
+            }
+        }
+        assert!(vertex_count > 0);
     }
 
     #[test]
