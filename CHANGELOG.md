@@ -34,7 +34,9 @@ Possible log types:
 - [added] Added `RenderConfiguration::show_zero_size_objects`, to show objects which are drawn using a zero-size aperture.
   Off by default, since they're not part of the image.
 - [changed] `GerberRenderer` now draws the final image, so clear objects and macro exposure are rendered correctly.
-- [changed] `GerberLayer::bounding_box` excludes areas that have been cleared.
+- [changed] `GerberLayer::bounding_box` and `GerberLayer::try_bounding_box` exclude areas that have been cleared, and have a
+  new `BoundingBoxMode` parameter to specify if zero-size objects are included.
+- [fixed] `ViewState::fit_view` no longer results in an unusable scale when the bounding box is empty, or has no size.
 - [changed] Update `gerber_parser`, which now supports files that don't have one command per line, single digit G-codes,
   unicode escapes, macros with a single letter name and more of the deprecated macro primitives. This is a breaking change
   for users of the re-exported crate, since `GerberParserErrorWithContext::line` is replaced by `context`.

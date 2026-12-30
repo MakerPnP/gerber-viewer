@@ -8,7 +8,7 @@ use gerber_viewer::gerber_parser::parse;
 use gerber_viewer::gerber_types::{
     Aperture, ApertureDefinition, ApertureMacro, Command, ExtendedCode, MacroDecimal, MoirePrimitive,
 };
-use gerber_viewer::{BoundingBox, GerberImage, GerberLayer, GerberObject, ImageOptions};
+use gerber_viewer::{BoundingBox, BoundingBoxMode, GerberImage, GerberLayer, GerberObject, ImageOptions};
 use nalgebra::Point2;
 use rstest::rstest;
 
@@ -125,14 +125,56 @@ fn everything_cleared() {
 
     assert!(layer.image().is_empty());
     assert_eq!(layer.image().area(), 0.0);
-    assert!(layer.try_bounding_box().is_none());
+    for mode in [BoundingBoxMode::All, BoundingBoxMode::VisibleOnly] {
+        assert!(layer.try_bounding_box(mode).is_none());
+        assert!(layer.bounding_box(mode).is_empty());
+    }
 }
 
 #[test]
 fn bounding_box_excludes_cleared_areas() {
     let layer = build_layer("%ADD10R,10X10*%\nD10*\nX0Y0D03*\n%LPC*%\nX5000000Y0D03*\n");
 
-    assert_bounding_box(layer.bounding_box(), (-5.0, -5.0), (0.0, 5.0));
+    for mode in [BoundingBoxMode::All, BoundingBoxMode::VisibleOnly] {
+        assert_bounding_box(layer.bounding_box(mode), (-5.0, -5.0), (0.0, 5.0));
+    }
+}
+
+/// The image is 2x2, at 0,0.
+#[rstest]
+#[case::line("X-5000000Y0D02*\nX3000000Y4000000D01*\n", (-5.0, -1.0), (3.0, 4.0))]
+#[case::arc("G03*\nX5000000Y0D02*\nX5000000Y0I-5000000J0D01*\n", (-5.0, -5.0), (5.0, 5.0))]
+#[case::flash("X7000000Y-8000000D03*\n", (-1.0, -8.0), (7.0, 1.0))]
+#[case::inside_the_image("X500000Y0D03*\n", (-1.0, -1.0), (1.0, 1.0))]
+// clear zero-size objects are never shown
+#[case::clear("%LPC*%\nX7000000Y-8000000D03*\n", (-1.0, -1.0), (1.0, 1.0))]
+// everything else was cleared
+#[case::cleared_image("X7000000Y-8000000D03*\nX8000000D03*\n%LPC*%\nD12*\nX0Y0D03*\n", (7.0, -8.0), (8.0, -8.0))]
+fn bounding_box_can_include_zero_size_objects(
+    #[case] commands: &str,
+    #[case] min: (f64, f64),
+    #[case] max: (f64, f64),
+) {
+    let layer = build_layer(&format!(
+        "%ADD10C,0*%\n%ADD11R,2X2*%\n%ADD12R,9X9*%\nD11*\nX0Y0D03*\nD10*\n{commands}"
+    ));
+
+    assert_eq!(BoundingBoxMode::default(), BoundingBoxMode::All);
+    assert_bounding_box(layer.bounding_box(BoundingBoxMode::All), min, max);
+    assert!(!layer.is_empty());
+
+    match layer.image().is_empty() {
+        true => assert!(
+            layer
+                .try_bounding_box(BoundingBoxMode::VisibleOnly)
+                .is_none()
+        ),
+        false => assert_bounding_box(
+            layer.bounding_box(BoundingBoxMode::VisibleOnly),
+            (-1.0, -1.0),
+            (1.0, 1.0),
+        ),
+    }
 }
 
 /// Some files only use zero-width apertures, e.g. for outlines.
@@ -155,7 +197,18 @@ fn objects_without_an_area_have_a_bounding_box_but_no_image(
     let layer = build_layer(&format!("%ADD10C,0*%\nD10*\n{commands}"));
 
     assert!(layer.image().is_empty());
-    assert_bounding_box(layer.try_bounding_box().unwrap(), min, max);
+    assert_bounding_box(
+        layer
+            .try_bounding_box(BoundingBoxMode::All)
+            .unwrap(),
+        min,
+        max,
+    );
+    assert!(
+        layer
+            .try_bounding_box(BoundingBoxMode::VisibleOnly)
+            .is_none()
+    );
 }
 
 /// They're not part of the image, but renderers can optionally show them.

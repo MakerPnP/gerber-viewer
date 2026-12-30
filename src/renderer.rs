@@ -499,6 +499,7 @@ mod image_tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::BoundingBoxMode;
 
     const RING: &str =
         "%FSLAX26Y26*%\n%MOMM*%\n%ADD10C,10*%\n%ADD11C,6*%\nD10*\nX0Y0D03*\n%LPC*%\nD11*\nX0Y0D03*\nM02*\n";
@@ -868,7 +869,7 @@ mod image_tests {
             ..view()
         };
         let renderer = GerberRenderer::new(&configuration, view, &GerberTransform::default(), layer);
-        let bounding_box = layer.bounding_box();
+        let bounding_box = layer.bounding_box(BoundingBoxMode::VisibleOnly);
         // the line is centered on the contour, with smoothed edges.
         let expected = Rect::from_two_pos(
             renderer.gerber_to_screen_coordinates(&bounding_box.min),

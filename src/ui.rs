@@ -134,9 +134,19 @@ impl ViewState {
     /// inputs, viewport of UI area to render.
     /// bounding box of all gerber layers to render.
     /// initial zoom factor, e.g. 0.5 for 50%.
+    ///
+    /// Does nothing if the bounding box is empty, and only centers the view if the bounding box has no size.
     pub fn fit_view(&mut self, viewport: Rect, bbox: &BoundingBox, initial_zoom_factor: f32) {
         let content_width = bbox.width();
         let content_height = bbox.height();
+
+        if bbox.is_empty() {
+            return;
+        }
+        if content_width == 0.0 && content_height == 0.0 {
+            self.center_view(viewport, bbox);
+            return;
+        }
 
         // Calculate scale to fit the content (100% zoom)
         self.base_scale = f32::min(
@@ -267,5 +277,52 @@ impl DisplayInfo {
     pub fn set_dpi(&mut self, dpi_x: f32, dpi_y: f32) {
         self.dpi_x = dpi_x;
         self.dpi_y = dpi_y;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    const VIEWPORT: Rect = Rect {
+        min: Pos2::new(100.0, 0.0),
+        max: Pos2::new(300.0, 100.0),
+    };
+
+    fn fit(points: &[(f64, f64)]) -> ViewState {
+        let points: Vec<_> = points
+            .iter()
+            .map(|(x, y)| Point2::new(*x, *y))
+            .collect();
+        let mut view = ViewState {
+            translation: Vec2::new(7.0, 8.0),
+            scale: 3.0,
+            ..ViewState::default()
+        };
+        view.fit_view(VIEWPORT, &BoundingBox::from_points(&points), 1.0);
+        view
+    }
+
+    #[rstest]
+    #[case::area(&[(0.0, 0.0), (10.0, 10.0)], (5.0, 5.0), 9.5)]
+    #[case::horizontal_line(&[(0.0, 4.0), (10.0, 4.0)], (5.0, 4.0), 19.0)]
+    #[case::vertical_line(&[(2.0, 0.0), (2.0, 10.0)], (2.0, 5.0), 9.5)]
+    // e.g. the flash of a zero-size aperture, there's no scale that fits.
+    #[case::point(&[(20.0, 30.0)], (20.0, 30.0), 3.0)]
+    fn test_fit_view(#[case] points: &[(f64, f64)], #[case] center: (f64, f64), #[case] expected_scale: f32) {
+        let view = fit(points);
+
+        assert!((view.scale - expected_scale).abs() < 1e-4, "scale: {}", view.scale);
+        let position = view.gerber_to_screen_coords(Point2::new(center.0, center.1));
+        assert!(position.distance(VIEWPORT.center()) < 1e-3, "position: {position}");
+    }
+
+    #[test]
+    fn test_fit_view_when_there_is_nothing_to_fit() {
+        let view = fit(&[]);
+
+        assert_eq!((view.translation, view.scale), (Vec2::new(7.0, 8.0), 3.0));
     }
 }

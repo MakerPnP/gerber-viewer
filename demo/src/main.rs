@@ -9,7 +9,7 @@ use gerber_viewer::BoundingBox;
 use gerber_viewer::GerberTransform;
 use gerber_viewer::gerber_parser::parse;
 use gerber_viewer::{
-    GerberLayer, GerberObject, GerberRenderer, HighlightStyle, HitTest, ObjectKinds, PolarityFilter,
+    BoundingBoxMode, GerberLayer, GerberObject, GerberRenderer, HighlightStyle, HitTest, ObjectKinds, PolarityFilter,
     RenderConfiguration, ToPosition, UiState, ViewState, draw_arrow, draw_crosshair, draw_marker, draw_outline,
 };
 use nalgebra::{Point2, Vector2, Vector3};
@@ -102,6 +102,8 @@ struct DisplayOptions {
     show_bounding_box: bool,
     /// Bounding box of the layer, transformed with the layer (GREEN)
     show_layer_bounding_box: bool,
+    /// Used for both bounding boxes, and to fit the layer in the view.
+    bounding_box_mode: BoundingBoxMode,
 }
 
 impl Default for DisplayOptions {
@@ -111,6 +113,7 @@ impl Default for DisplayOptions {
             highlight_objects: true,
             show_bounding_box: true,
             show_layer_bounding_box: true,
+            bounding_box_mode: BoundingBoxMode::default(),
         }
     }
 }
@@ -138,6 +141,20 @@ impl DisplayOptions {
                 .on_hover_text("Axis-aligned bounding box of the transformed layer");
             ui.checkbox(&mut self.show_layer_bounding_box, "Layer bounding box (green)")
                 .on_hover_text("Bounding box of the layer, rotates with the layer");
+
+            let mut include_zero_size_objects = self.bounding_box_mode == BoundingBoxMode::All;
+            if ui
+                .checkbox(&mut include_zero_size_objects, "Zero-size objects in bounding box")
+                .on_hover_text(
+                    "Includes zero-size objects in the bounding boxes, and when fitting the layer in the view",
+                )
+                .changed()
+            {
+                self.bounding_box_mode = match include_zero_size_objects {
+                    true => BoundingBoxMode::All,
+                    false => BoundingBoxMode::VisibleOnly,
+                };
+            }
         });
     }
 }
@@ -151,6 +168,8 @@ struct GerberViewerInstance {
     view_state: ViewState,
     ui_state: UiState,
     needs_view_fitting: bool,
+    /// The view is fitted again when this changes.
+    bounding_box_mode: BoundingBoxMode,
     transform: GerberTransform,
 }
 
@@ -179,6 +198,7 @@ impl GerberViewerInstance {
             view_state: Default::default(),
             ui_state: Default::default(),
             needs_view_fitting: true,
+            bounding_box_mode: BoundingBoxMode::default(),
             transform,
         }
     }
@@ -204,7 +224,14 @@ impl GerberViewerInstance {
     }
 
     fn fit_view(&mut self, viewport: Rect) {
-        let layer_bbox = self.gerber_layer.bounding_box();
+        self.needs_view_fitting = false;
+
+        let Some(layer_bbox) = self
+            .gerber_layer
+            .try_bounding_box(self.bounding_box_mode)
+        else {
+            return;
+        };
 
         let image_transform_matrix = self
             .gerber_layer
@@ -218,7 +245,6 @@ impl GerberViewerInstance {
 
         self.view_state
             .fit_view(viewport, &layer_bbox, self.settings.zoom_factor);
-        self.needs_view_fitting = false;
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, options: &DisplayOptions, frame_delta: f32) {
@@ -256,7 +282,15 @@ impl GerberViewerInstance {
                 // Compute bounding box and outline
                 //
 
-                let bbox = self.gerber_layer.bounding_box();
+                if self.bounding_box_mode != options.bounding_box_mode {
+                    self.bounding_box_mode = options.bounding_box_mode;
+                    self.needs_view_fitting = true;
+                }
+
+                let bbox = self
+                    .gerber_layer
+                    .bounding_box(self.bounding_box_mode);
+                let has_bbox = !bbox.is_empty();
                 let image_transform_matrix = self
                     .gerber_layer
                     .image_transform()
@@ -368,10 +402,10 @@ impl GerberViewerInstance {
                     })
                     .collect();
 
-                if options.show_bounding_box {
+                if options.show_bounding_box && has_bbox {
                     draw_outline(&painter, bbox_vertices_screen, Color32::RED);
                 }
-                if options.show_layer_bounding_box {
+                if options.show_layer_bounding_box && has_bbox {
                     draw_outline(&painter, outline_vertices_screen, Color32::GREEN);
                 }
 

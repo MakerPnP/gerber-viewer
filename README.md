@@ -57,6 +57,7 @@ The objects in a gerber file are combined to create the final image, as they wou
 depend on egui, so it can be used to draw or export the layer using other methods.
 
 Objects drawn using a zero-size aperture are not part of the image, use `GerberLayer::zero_size_objects()` to access them.
+`GerberLayer::bounding_box()` can include them, so that things like board outlines are visible when fitting a layer in a view.
 
 The image supports dark/clear polarity (LP), exposure in macros, and holes in all standard apertures.
 

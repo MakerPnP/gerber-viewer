@@ -13,10 +13,23 @@ use crate::interpreter::{build_objects, find_unit};
 use crate::objects::{GraphicalObject, ObjectTransform};
 use crate::types::Exposure;
 
+/// What to include in [`GerberLayer::bounding_box`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BoundingBoxMode {
+    /// Includes [zero-size objects](GerberObject::is_zero_size), except for clear ones, regardless of whether they're shown.
+    ///
+    /// Use this to fit a layer in a view, since things like the outline of a board can be zero-size.
+    #[default]
+    All,
+    /// Only the final [`image`](GerberLayer::image).
+    VisibleOnly,
+}
+
 #[derive(Clone, Debug)]
 pub struct GerberLayer {
     commands: Vec<Command>,
     image: GerberImage,
+    /// See [`BoundingBoxMode::All`]
     bounding_box: BoundingBox,
 
     image_transform: GerberImageTransform,
@@ -80,18 +93,24 @@ impl GerberLayer {
         let objects = build_objects(&commands);
         let image = GerberImage::from_objects(&objects, unit, image_options);
 
-        let bounding_box = match image.is_blank() {
-            // Some files only use zero-width apertures, e.g. for outlines, which still need to be located.
-            true => objects_bounding_box(&objects, curve_tolerance),
-            false => image.bounding_box().clone(),
-        };
-        let image_transform = GerberLayer::build_image_transform(&commands);
-        let zero_size_objects = objects
+        let zero_size_objects: Arc<[usize]> = objects
             .iter()
             .enumerate()
             .filter(|(_, object)| object.polarity == Polarity::Dark && object.is_zero_size())
             .map(|(index, _)| index)
             .collect();
+        let bounding_box = match image.is_blank() {
+            // Nothing has an area, but it still needs to be located. e.g. regions that only have a single line.
+            true => objects_bounding_box(&objects, curve_tolerance),
+            false => {
+                let mut bounding_box = image.bounding_box().clone();
+                for index in zero_size_objects.iter() {
+                    bounding_box.expand(&objects[*index].bounding_box(curve_tolerance));
+                }
+                bounding_box
+            }
+        };
+        let image_transform = GerberLayer::build_image_transform(&commands);
 
         Self {
             commands,
@@ -104,14 +123,21 @@ impl GerberLayer {
         }
     }
 
-    /// It's possible to have a gerber file with no primitives
+    /// It's possible to have a gerber file with no primitives. Layers that only have zero-size objects are not empty.
     pub fn is_empty(&self) -> bool {
         self.bounding_box.is_empty()
     }
 
-    /// Bounds of the final [`image`](Self::image), things that have been cleared are not included.
-    pub fn bounding_box(&self) -> &BoundingBox {
-        &self.bounding_box
+    /// Bounds of the final [`image`](Self::image), and optionally the zero-size objects. Things that have been cleared are not
+    /// included.
+    ///
+    /// This is [empty](BoundingBox::is_empty) when there's nothing to include, see also
+    /// [`try_bounding_box`](Self::try_bounding_box).
+    pub fn bounding_box(&self, mode: BoundingBoxMode) -> &BoundingBox {
+        match mode {
+            BoundingBoxMode::All => &self.bounding_box,
+            BoundingBoxMode::VisibleOnly => self.image.bounding_box(),
+        }
     }
 
     /// Do the work required to render the layer, which is otherwise done the first time that the layer is rendered.
@@ -127,12 +153,9 @@ impl GerberLayer {
         &self.image
     }
 
-    /// Return the bounding box if the gerber file resulted in primitives which need drawing.
-    pub fn try_bounding_box(&self) -> Option<&BoundingBox> {
-        match self.is_empty() {
-            true => None,
-            false => Some(&self.bounding_box),
-        }
+    /// Like [`bounding_box`](Self::bounding_box), but returns `None` when it's empty.
+    pub fn try_bounding_box(&self, mode: BoundingBoxMode) -> Option<&BoundingBox> {
+        Some(self.bounding_box(mode)).filter(|bounding_box| !bounding_box.is_empty())
     }
 
     /// The commands used to create the layer.

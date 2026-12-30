@@ -5,7 +5,7 @@
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use egui::{Color32, Context, LayerId, Pos2, RawInput, Rect};
-use gerber_viewer::{GerberLayer, GerberRenderer, GerberTransform, RenderConfiguration, ViewState};
+use gerber_viewer::{BoundingBoxMode, GerberLayer, GerberRenderer, GerberTransform, RenderConfiguration, ViewState};
 
 mod common;
 
@@ -53,7 +53,7 @@ fn bench_first_frame(c: &mut Criterion) {
         let layer = GerberLayer::new(input.commands);
 
         let mut view = ViewState::default();
-        view.fit_view(VIEWPORT, layer.bounding_box(), 0.9);
+        view.fit_view(VIEWPORT, layer.bounding_box(BoundingBoxMode::All), 0.9);
 
         // sanity check, painting something that isn't visible is quick.
         let primitives = draw_frame(&context, view, Some(&layer.clone()));
