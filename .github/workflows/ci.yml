@@ -27,6 +27,9 @@ jobs:
           toolchain: "${{ matrix.toolchain }}"
       - name: Run check
         run: cargo check --all-features
+      # The dev-dependencies enable features, so the tests don't find code that's missing a feature gate.
+      - name: Run check (no-default-features)
+        run: cargo check --no-default-features
       - name: Run tests
         run: cargo test --all-features
       - name: Run tests (no-default-features)
