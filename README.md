@@ -56,6 +56,9 @@ The objects in a gerber file are combined to create the final image, as they wou
 `GerberLayer::image()` to access it. The image consists of filled shapes with holes, which do not overlap, and doesn't
 depend on egui, so it can be used to draw or export the layer using other methods.
 
+Lines and arcs drawn using a zero-width aperture are not part of the image, use `GerberLayer::zero_width_lines()` to access
+them.
+
 The image supports dark/clear polarity (LP), exposure in macros, and holes in all standard apertures.
 
 ## Finding objects
@@ -121,6 +124,8 @@ The list of supported features will be improved as developer time permits, if yo
 | ✅         | Mirroring of layer                         |
 | ✅         | X/Y Offset of layer                        |
 | ✅         | Contours of the final image                |
+| ✅         | Minimum width for thin lines               |
+| ✅         | Showing zero-width lines (optional)        |
 | ✅         | Finding and highlighting objects           |
 
 ### Unsupported deprecated features

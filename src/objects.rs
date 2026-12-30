@@ -273,15 +273,7 @@ impl GraphicalObject {
             }
             ObjectShape::Arc(stroke) => {
                 let stroke = stroke.transformed(transform);
-                let arc = &stroke.arc;
-                let end = |angle: f64| Vector2::new(angle.cos(), angle.sin()) * arc.radius;
-                let points: Vec<_> =
-                    flatten_arc_interior(arc.radius, arc.start_angle, arc.turn_angle(), curve_tolerance)
-                        .into_iter()
-                        .chain([end(arc.start_angle), end(arc.end_angle())])
-                        .map(|offset| arc.center + offset)
-                        .collect();
-                expand(&points, stroke.pen.extent());
+                expand(&stroke.arc.flatten(curve_tolerance), stroke.pen.extent());
             }
             ObjectShape::Region(contours) => contours.iter().for_each(|contour| {
                 expand(
@@ -291,6 +283,25 @@ impl GraphicalObject {
             }),
         }
         bounding_box
+    }
+
+    /// The path of a line or an arc that has no width, and thus no area. Returns `None` for everything else.
+    ///
+    /// * `curve_tolerance` in gerber units.
+    pub fn zero_width_line(&self, curve_tolerance: f64) -> Option<Vec<Point2<f64>>> {
+        match &self.shape {
+            ObjectShape::Draw(draw) if draw.pen.largest_width() == 0.0 => {
+                let draw = draw.transformed(&self.transform);
+                Some(vec![draw.start, draw.end])
+            }
+            ObjectShape::Arc(stroke) if stroke.pen.largest_width() == 0.0 => Some(
+                stroke
+                    .arc
+                    .transformed(&self.transform)
+                    .flatten(curve_tolerance),
+            ),
+            _ => None,
+        }
     }
 }
 
@@ -444,6 +455,23 @@ pub(crate) struct ArcGeometry {
 }
 
 impl ArcGeometry {
+    /// Includes the start and the end.
+    pub fn flatten(&self, tolerance: f64) -> Vec<Point2<f64>> {
+        let end = |angle: f64| Vector2::new(angle.cos(), angle.sin()) * self.radius;
+
+        [end(self.start_angle)]
+            .into_iter()
+            .chain(flatten_arc_interior(
+                self.radius,
+                self.start_angle,
+                self.turn_angle(),
+                tolerance,
+            ))
+            .chain([end(self.end_angle())])
+            .map(|offset| self.center + offset)
+            .collect()
+    }
+
     /// * `offset` the I and J parameters, relative to `start`.
     ///
     /// Returns `None` for linear interpolation.

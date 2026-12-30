@@ -19,6 +19,18 @@ pub struct RenderConfiguration {
     pub show_contours: bool,
     /// Width of the lines used to draw contours, in points, regardless of the zoom level.
     pub contour_width: f32,
+    /// Areas that are thinner than this are drawn using this width, so that they remain visible regardless of the zoom
+    /// level. In points.
+    ///
+    /// When it's 0.0 areas that are thinner than a pixel fade, according to how thin they are.
+    ///
+    /// Only affects what's visible, not the image itself. Areas that are thicker than 1mm are never affected.
+    pub minimum_width: f32,
+    /// Lines and arcs drawn using a zero-width aperture are not part of the image, but some EDA tools use them for things
+    /// like outlines.
+    ///
+    /// They are drawn on top of the image using the minimum width, or 1.0 if there isn't one.
+    pub show_zero_width_lines: bool,
 }
 
 impl Default for RenderConfiguration {
@@ -26,6 +38,8 @@ impl Default for RenderConfiguration {
         Self {
             show_contours: false,
             contour_width: 1.0,
+            minimum_width: 1.0,
+            show_zero_width_lines: false,
         }
     }
 }
@@ -99,6 +113,29 @@ impl<'a> GerberRenderer<'a> {
             ),
             false => self.paint_filled(painter, image, base_color),
         }
+
+        if self.configuration.show_zero_width_lines {
+            self.paint_zero_width_lines(painter, base_color);
+        }
+    }
+
+    #[profiling::function]
+    fn paint_zero_width_lines(&self, painter: &egui::Painter, color: Color32) {
+        let width = match self.configuration.show_contours {
+            true => self.configuration.contour_width,
+            false if self.configuration.minimum_width > 0.0 => self.configuration.minimum_width,
+            false => 1.0,
+        };
+
+        self.paint_paths(
+            painter,
+            self.layer
+                .zero_width_lines()
+                .iter()
+                .map(|path| self.simplify_path(path)),
+            Stroke::new(width, color),
+            Shape::line,
+        );
     }
 
     /// Highlight an object, by painting the entire area it affects on top of the layer.
@@ -121,7 +158,7 @@ impl<'a> GerberRenderer<'a> {
             })
             / painter.ctx().pixels_per_point();
 
-        let mesh_painter = MeshPainter::new(self.transform, feathering, color);
+        let mesh_painter = MeshPainter::new(self.transform, feathering, self.configuration.minimum_width, color);
         let clip_rect = painter.clip_rect();
 
         painter.extend(
@@ -140,29 +177,56 @@ impl<'a> GerberRenderer<'a> {
 
     #[profiling::function]
     fn paint_contours(&self, painter: &egui::Painter, image: &GerberImage, stroke: Stroke) {
-        // lines are centered on the contour, and have smoothed edges
+        self.paint_paths(
+            painter,
+            image
+                .shapes()
+                .iter()
+                .flat_map(|shape| shape.contours())
+                .map(|contour| self.simplify_contour(contour)),
+            stroke,
+            |points, stroke| Shape::closed_line(cut_off_sharp_corners(&points), stroke),
+        );
+    }
+
+    /// Paints the paths which are visible. Paths that only have a single point are too small for a line, so they're painted
+    /// as a dot.
+    fn paint_paths(
+        &self,
+        painter: &egui::Painter,
+        paths: impl Iterator<Item = Vec<Pos2>>,
+        stroke: Stroke,
+        create_line: impl Fn(Vec<Pos2>, Stroke) -> Shape,
+    ) {
+        // lines are centered on the path, and have smoothed edges
         let clip_rect = painter
             .clip_rect()
             .expand(stroke.width + 1.0);
 
         painter.extend(
-            image
-                .shapes()
-                .iter()
-                .flat_map(|shape| shape.contours())
-                .filter_map(|contour| {
-                    let points = cut_off_sharp_corners(&self.simplify_contour(contour));
-                    Rect::from_points(&points)
-                        .intersects(clip_rect)
-                        .then(|| Shape::closed_line(points, stroke))
+            paths
+                .filter(|points| Rect::from_points(points).intersects(clip_rect))
+                .map(|points| match points[..] {
+                    [point] => Shape::circle_filled(point, stroke.width / 2.0, stroke.color),
+                    _ => create_line(points, stroke),
                 }),
         );
     }
 
-    /// Images can have a huge number of vertices, when zoomed out most of them are too close together to be visible.
     fn simplify_contour(&self, contour: &[Point2<f64>]) -> Vec<Pos2> {
+        let mut points = self.simplify_path(contour);
+
+        // The contour is closed, so the last vertex is followed by the first one
+        while points.len() > 1 && points[0].distance_sq(points[points.len() - 1]) < MIN_CONTOUR_SEGMENT_LENGTH.powi(2) {
+            points.pop();
+        }
+        points
+    }
+
+    /// Images can have a huge number of vertices, when zoomed out most of them are too close together to be visible.
+    fn simplify_path(&self, path: &[Point2<f64>]) -> Vec<Pos2> {
         let mut points: Vec<Pos2> = Vec::new();
-        for vertex in contour {
+        for vertex in path {
             let point = self.transform.to_screen_pos(*vertex);
             let is_visible = points
                 .last()
@@ -170,11 +234,6 @@ impl<'a> GerberRenderer<'a> {
             if is_visible {
                 points.push(point);
             }
-        }
-
-        // The contour is closed, so the last vertex is followed by the first one
-        while points.len() > 2 && points[0].distance_sq(points[points.len() - 1]) < MIN_CONTOUR_SEGMENT_LENGTH.powi(2) {
-            points.pop();
         }
         points
     }
@@ -287,11 +346,13 @@ struct MeshPainter {
     scale: f32,
     /// The width of the area, in points, where the color fades from opaque to transparent. 0.0 = disabled.
     feathering: f32,
+    /// In points, 0.0 = disabled.
+    minimum_width: f32,
     color: Color32,
 }
 
 impl MeshPainter {
-    fn new(transform: ScreenTransform, feathering: f32, color: Color32) -> Self {
+    fn new(transform: ScreenTransform, feathering: f32, minimum_width: f32, color: Color32) -> Self {
         let linear = transform.linear;
         let scale = transform.determinant().abs().sqrt();
 
@@ -300,6 +361,7 @@ impl MeshPainter {
             normal_transform: (linear / scale).map(|value| value as f32),
             scale: scale as f32,
             feathering,
+            minimum_width: minimum_width.max(0.0),
             color,
         }
     }
@@ -312,7 +374,7 @@ impl MeshPainter {
             .map(|vertex| self.transform.to_screen_pos(vertex))
             .collect::<Vec<_>>();
 
-        Rect::from_points(&points).expand(self.feathering)
+        Rect::from_points(&points).expand(self.feathering + self.minimum_width)
     }
 
     fn build_mesh(&self, tile: &MeshTile) -> Mesh {
@@ -355,20 +417,30 @@ impl MeshPainter {
     ///
     /// When the area is thinner than that then the opaque parts meet in the middle and the opacity is reduced so that the
     /// average brightness is the same as that of a thinner line.
+    ///
+    /// Before that, areas that are thinner than the minimum width are expanded, on both sides, until they're not.
     fn edge_offset_and_opacity(&self, vertex: &MeshVertex) -> (f32, f32) {
         let half = self.feathering / 2.0;
+        let half_minimum = self.minimum_width / 2.0;
+        let half_thickness = vertex.thickness * self.scale / 2.0;
+        let expansion = (half_minimum - half_thickness).max(0.0);
         if vertex.is_outside {
-            return (half, 0.0);
+            return (expansion + half, 0.0);
         }
 
-        let half_thickness = vertex.thickness * self.scale / 2.0;
-        let half_triangle_thickness = vertex.triangle_thickness * self.scale / 2.0;
+        let half_triangle_thickness = (vertex.triangle_thickness * self.scale / 2.0).max(half_minimum);
 
         let opacity = match half_triangle_thickness < half {
             true => 2.0 * half_triangle_thickness / (half_triangle_thickness + half),
             false => 1.0,
         };
-        (-half_thickness.min(half), opacity)
+        (
+            expansion
+                - half_thickness
+                    .max(half_minimum)
+                    .min(half),
+            opacity,
+        )
     }
 }
 
@@ -463,6 +535,7 @@ mod image_tests {
         let configuration = RenderConfiguration {
             show_contours: true,
             contour_width: 4.0,
+            ..RenderConfiguration::default()
         };
         let renderer = GerberRenderer::new(&configuration, view(), &GerberTransform::default(), &layer);
 
@@ -475,6 +548,154 @@ mod image_tests {
         // the areas are not filled
         assert_eq!(color_at(4.03, 0.02), None);
         assert_eq!(color_at(0.01, 0.02), None);
+    }
+
+    /// The commands draw something that's on the X axis at 0,0
+    #[rstest]
+    #[case::line("%ADD10C,0.001*%\nD10*\nX-50000000Y0D02*\nX50000000D01*\n")]
+    #[case::end_of_line("%ADD10C,0.001*%\nD10*\nX-50000000Y0D02*\nX0D01*\n")]
+    #[case::arc(
+        "%ADD10C,0.001*%\nD10*\nG75*\nX0Y-50000000D02*\nG03*\nX0Y-50000000I0J50000000D01*\nX0Y0D02*\nX0Y0I0J50000000D01*\n"
+    )]
+    #[case::rectangle("%ADD10R,50X0.002*%\nD10*\nX0Y0D03*\n")]
+    #[case::circle("%ADD10C,0.001*%\nD10*\nX0Y0D03*\n")]
+    #[case::thicker_circle("%ADD10C,0.007*%\nD10*\nX0Y0D03*\n")]
+    fn test_minimum_width(#[case] commands: &str, #[values(0.5, 5.0, 100.0)] scale: f32) {
+        let layer = build_layer(&format!("%FSLAX26Y26*%\n%MOMM*%\nG01*\n{commands}M02*\n"));
+        let configuration = RenderConfiguration {
+            minimum_width: 5.0,
+            ..RenderConfiguration::default()
+        };
+        let view = ViewState {
+            scale,
+            ..view()
+        };
+        let renderer = GerberRenderer::new(&configuration, view, &GerberTransform::default(), &layer);
+
+        let primitives = paint(&renderer);
+
+        let origin = renderer.gerber_to_screen_coordinates(&Point2::origin());
+        let color_at = |offset: f32| color_at(&primitives, origin + Vec2::new(-0.1, offset));
+        // 5 points wide, half a point at each edge is fading
+        for offset in [-1.7, -0.6, 0.6, 1.7] {
+            assert_eq!(color_at(offset), Some(COLOR), "offset: {offset}");
+        }
+        for offset in [-3.2, 3.2] {
+            assert_eq!(color_at(offset), None, "offset: {offset}");
+        }
+    }
+
+    fn vertices(primitives: &[ClippedPrimitive]) -> Vec<Vertex> {
+        primitives
+            .iter()
+            .flat_map(|primitive| match &primitive.primitive {
+                Primitive::Mesh(mesh) => mesh.vertices.clone(),
+                _ => vec![],
+            })
+            .collect()
+    }
+
+    fn paint_with_minimum_width(commands: &str, minimum_width: f32) -> Vec<Vertex> {
+        let layer = build_layer(&format!("%FSLAX26Y26*%\n%MOMM*%\nG01*\n{commands}M02*\n"));
+        let configuration = RenderConfiguration {
+            minimum_width,
+            ..RenderConfiguration::default()
+        };
+
+        vertices(&paint(&GerberRenderer::new(
+            &configuration,
+            view(),
+            &GerberTransform::default(),
+            &layer,
+        )))
+    }
+
+    #[test]
+    fn test_minimum_width_does_not_affect_thicker_areas() {
+        // 0.5mm = 10 points
+        let commands = "%ADD10C,0.5*%\n%ADD11R,5X5*%\nD10*\nX0Y0D02*\nX7000000Y3000000D01*\nD11*\nX-5000000Y0D03*\n";
+
+        let expected = paint_with_minimum_width(commands, 0.0);
+
+        assert!(!expected.is_empty());
+        assert_eq!(paint_with_minimum_width(commands, 3.5), expected);
+    }
+
+    #[test]
+    fn test_thin_areas_fade_without_a_minimum_width() {
+        let opacity = |diameter: f64, minimum_width: f32| {
+            let commands = format!("%ADD10C,{diameter}*%\nD10*\nX0Y0D02*\nX5000000D01*\n");
+            paint_with_minimum_width(&commands, minimum_width)
+                .iter()
+                .map(|vertex| vertex.color.a())
+                .max()
+                .unwrap()
+        };
+
+        // 0.02 to 0.6 points
+        let faded = [0.001, 0.003, 0.01, 0.03].map(|diameter| opacity(diameter, 0.0));
+        assert!(faded.is_sorted_by(|a, b| a < b), "{faded:?}");
+        assert!(faded[3] < 255, "{faded:?}");
+
+        assert_eq!(
+            [0.001, 0.003, 0.01, 0.03].map(|diameter| opacity(diameter, 1.0)),
+            [255; 4]
+        );
+    }
+
+    const ZERO_WIDTH_LINES: &str = "%FSLAX26Y26*%\n%MOMM*%\nG75*\nG01*\n%ADD10C,0*%\n%ADD11C,1*%\n\
+        D11*\nX8000000Y8000000D03*\nD10*\n\
+        X-5000000Y0D02*\nX5000000D01*\n\
+        X3000000Y-5000000D02*\nG03*\nX3000000Y-5000000I-3000000J0D01*\nG01*\n\
+        %LPC*%\nX-5000000Y4000000D02*\nX5000000D01*\nM02*\n";
+
+    #[rstest]
+    #[case::hidden(false, false, 4.0, None)]
+    #[case::shown(true, false, 4.0, Some(COLOR))]
+    #[case::shown_with_contours(true, true, 0.0, Some(COLOR))]
+    fn test_zero_width_lines(
+        #[case] show_zero_width_lines: bool,
+        #[case] show_contours: bool,
+        #[case] minimum_width: f32,
+        #[case] expected: Option<Color32>,
+    ) {
+        assert!(!RenderConfiguration::default().show_zero_width_lines);
+        let layer = build_layer(ZERO_WIDTH_LINES);
+        let configuration = RenderConfiguration {
+            show_contours,
+            contour_width: 4.0,
+            minimum_width,
+            show_zero_width_lines,
+        };
+        let renderer = GerberRenderer::new(&configuration, view(), &GerberTransform::default(), &layer);
+
+        let primitives = paint(&renderer);
+
+        let color_at = |x, y| color_at(&primitives, renderer.gerber_to_screen_coordinates(&Point2::new(x, y)));
+        assert_eq!(color_at(1.02, 0.03), expected);
+        // the bottom, and the left, of the circle
+        assert_eq!(color_at(0.02, -8.02), expected);
+        assert_eq!(color_at(-3.02, -5.03), expected);
+        // clear lines are never visible
+        assert_eq!(color_at(1.02, 4.03), None);
+    }
+
+    /// Contours that are too small to be drawn as a line
+    #[test]
+    fn test_contour_of_tiny_flash() {
+        let layer = build_layer("%FSLAX26Y26*%\n%MOMM*%\n%ADD10C,0.001*%\nD10*\nX0Y0D03*\nM02*\n");
+        let configuration = RenderConfiguration {
+            show_contours: true,
+            contour_width: 4.0,
+            ..RenderConfiguration::default()
+        };
+        let renderer = GerberRenderer::new(&configuration, view(), &GerberTransform::default(), &layer);
+
+        let primitives = paint(&renderer);
+
+        let origin = renderer.gerber_to_screen_coordinates(&Point2::origin());
+        assert_eq!(color_at(&primitives, origin + Vec2::new(0.3, 0.2)), Some(COLOR));
+        assert_eq!(color_at(&primitives, origin + Vec2::new(6.0, 0.0)), None);
     }
 
     #[rstest]

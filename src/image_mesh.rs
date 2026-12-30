@@ -65,7 +65,7 @@ pub(crate) struct MeshOptions {
     ///
     /// Only areas that are thinner than a pixel need special treatment, so this determines how far it's possible to zoom out.
     pub max_thickness: f64,
-    /// Features smaller than this are the result of rounding.
+    /// Features smaller than this are the result of rounding, except when it's the distance between opposite edges.
     pub min_thickness: f64,
 }
 
@@ -387,9 +387,16 @@ fn touching_circle_radius(
     let (a_x, a_y, b_x, b_y) = (a.x, a.y, b.x, b.y);
     let mut radius = f64::INFINITY;
 
+    let (edge_x, edge_y) = (b_x - a_x, b_y - a_y);
+    let length = edge_x.hypot(edge_y);
+    let (edge_inward_x, edge_inward_y) = (-edge_y / length, edge_x / length);
+    let alignment = inward_x * edge_inward_x + inward_y * edge_inward_y;
+    // Not facing the same way as the vertex, so there's a side, or the end, of a thin area between them.
+    let is_opposite = alignment < 0.1;
+
     for (offset_x, offset_y) in [(a_x - x, a_y - y), (b_x - x, b_y - y)] {
         let distance_squared = offset_x * offset_x + offset_y * offset_y;
-        if distance_squared < min_thickness * min_thickness {
+        if distance_squared < min_thickness * min_thickness && !is_opposite {
             // connected to the vertex, or close enough to be considered as such.
             return None;
         }
@@ -403,17 +410,15 @@ fn touching_circle_radius(
     //
     // This only matters for long edges. Short edges are usually part of a flattened curve, only their ends are on the curve so
     // using anything between the ends would under-estimate the radius.
-    let (edge_x, edge_y) = (b_x - a_x, b_y - a_y);
-    let length = edge_x.hypot(edge_y);
-    let (edge_inward_x, edge_inward_y) = (-edge_y / length, edge_x / length);
     let distance = (x - a_x) * edge_inward_x + (y - a_y) * edge_inward_y;
-    let denominator = 1.0 - (inward_x * edge_inward_x + inward_y * edge_inward_y);
+    let denominator = 1.0 - alignment;
 
     if distance > 0.0 && denominator > 1e-12 {
         let candidate = distance / denominator;
         let (center_x, center_y) = (x + inward_x * candidate, y + inward_y * candidate);
         let progress = ((center_x - a_x) * edge_x + (center_y - a_y) * edge_y) / length;
-        if candidate * 2.0 > min_thickness && length > candidate && (0.0..=length).contains(&progress) {
+        let is_large_enough = is_opposite || candidate * 2.0 > min_thickness;
+        if is_large_enough && length > candidate && (0.0..=length).contains(&progress) {
             radius = radius.min(candidate);
         }
     }
@@ -621,6 +626,30 @@ mod tests {
         for vertex in &mesh.tiles[0].vertices {
             assert!(
                 vertex.thickness == expected || (vertex.thickness - expected).abs() < expected * 0.05,
+                "thickness: {}, expected: {}",
+                vertex.thickness,
+                expected
+            );
+        }
+    }
+
+    /// Thinner than [`MeshOptions::min_thickness`]
+    #[cfg(feature = "parser")]
+    #[rstest]
+    #[case::draw("%ADD10C,0.001*%\nD10*\nX0Y0D02*\nX5000000Y3000000D01*\n", 0.001)]
+    #[case::draws(
+        "%ADD10C,0.001*%\nD10*\nX0Y0D02*\nX5000000D01*\nY3000000D01*\nX0D01*\nY0D01*\n",
+        0.001
+    )]
+    #[case::circle("%ADD10C,0.001*%\nD10*\nX0Y0D03*\n", 0.001)]
+    #[case::rectangle("%ADD10R,5X0.002*%\nD10*\nX0Y0D03*\n", 0.002)]
+    fn test_thickness_of_very_thin_areas(#[case] body: &str, #[case] expected: f32) {
+        let layer = parse(&format!("%FSLAX26Y26*%\n%MOMM*%\nG01*\n{body}M02*\n"));
+        let mesh = ImageMesh::new(layer.image(), OPTIONS);
+
+        for vertex in &mesh.tiles[0].vertices {
+            assert!(
+                (expected * 0.5..=expected * 2.0).contains(&vertex.thickness),
                 "thickness: {}, expected: {}",
                 vertex.thickness,
                 expected

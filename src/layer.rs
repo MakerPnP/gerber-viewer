@@ -2,7 +2,7 @@ use std::f64::consts::FRAC_PI_2;
 use std::ops::Add;
 use std::sync::{Arc, OnceLock};
 
-use gerber_types::{Aperture, ApertureMacro, Command, ExtendedCode, ImageRotation};
+use gerber_types::{Aperture, ApertureMacro, Command, ExtendedCode, ImageRotation, Polarity};
 use nalgebra::{Point2, Vector2};
 
 use super::GerberImageTransform;
@@ -25,6 +25,8 @@ pub struct GerberLayer {
     curve_tolerance: f64,
     /// Created when needed
     objects: OnceLock<Arc<[GerberObject]>>,
+    /// Not part of the image
+    zero_width_lines: Arc<[Vec<Point2<f64>>]>,
 }
 
 impl GerberLayer {
@@ -84,6 +86,11 @@ impl GerberLayer {
             false => image.bounding_box().clone(),
         };
         let image_transform = GerberLayer::build_image_transform(&commands);
+        let zero_width_lines = objects
+            .iter()
+            .filter(|object| object.polarity == Polarity::Dark)
+            .filter_map(|object| object.zero_width_line(curve_tolerance))
+            .collect();
 
         Self {
             commands,
@@ -92,6 +99,7 @@ impl GerberLayer {
             image_transform,
             curve_tolerance,
             objects: OnceLock::new(),
+            zero_width_lines,
         }
     }
 
@@ -111,6 +119,15 @@ impl GerberLayer {
     #[cfg(feature = "egui")]
     pub fn prepare_for_rendering(&self) {
         self.image.mesh();
+    }
+
+    /// The paths of the lines and arcs that were drawn, not cleared, using a zero-width aperture. Arcs are converted to
+    /// short lines.
+    ///
+    /// They're valid, but are not part of the [`image`](Self::image) since they have no area. Some EDA tools use them for
+    /// things like outlines, so renderers can optionally show them, using a width of their choice.
+    pub fn zero_width_lines(&self) -> &[Vec<Point2<f64>>] {
+        &self.zero_width_lines
     }
 
     /// The final image, with polarity taken into account.

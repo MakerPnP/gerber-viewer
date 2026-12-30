@@ -158,6 +158,37 @@ fn objects_without_an_area_have_a_bounding_box_but_no_image(
     assert_bounding_box(layer.try_bounding_box().unwrap(), min, max);
 }
 
+/// They're not part of the image, but renderers can optionally show them.
+#[test]
+fn zero_width_lines() {
+    let layer = build_layer(
+        "%ADD10C,0*%\n%ADD11C,1*%\n\
+        D11*\nX0Y0D02*\nX5000000D01*\n\
+        D10*\nX0Y1000000D02*\nX5000000Y2000000D01*\n\
+        X2000000Y0D02*\nG03*\nX0Y2000000I-2000000J0D01*\nG01*\n\
+        X0Y0D03*\n\
+        %LPC*%\nX0Y3000000D02*\nX5000000D01*\n",
+    );
+
+    let [line, arc] = layer.zero_width_lines() else {
+        panic!("unexpected lines: {:?}", layer.zero_width_lines());
+    };
+
+    assert_eq!(line, &[Point2::new(0.0, 1.0), Point2::new(5.0, 2.0)]);
+
+    let distance = |a: Point2<f64>, b: Point2<f64>| (a.x - b.x).hypot(a.y - b.y);
+    assert!(arc.len() > 10);
+    assert!(distance(arc[0], Point2::new(2.0, 0.0)) < 1e-9);
+    assert!(distance(arc[arc.len() - 1], Point2::new(0.0, 2.0)) < 1e-9);
+    assert!(
+        arc.iter()
+            .all(|point| (distance(*point, Point2::origin()) - 2.0).abs() < 1e-9)
+    );
+
+    // only the line with a width
+    assert_area(layer.image(), 5.0 + PI * 0.25);
+}
+
 //
 // Macros and holes
 //

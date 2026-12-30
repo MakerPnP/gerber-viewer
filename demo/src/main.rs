@@ -122,6 +122,15 @@ impl DisplayOptions {
                 "Show contours",
             )
             .on_hover_text("Draws the contours of the image instead of filling it");
+            ui.checkbox(
+                &mut self
+                    .renderer_configuration
+                    .show_zero_width_lines,
+                "Zero-width lines",
+            )
+            .on_hover_text(
+                "Shows lines and arcs that were drawn using a zero-width aperture, which are not part of the image",
+            );
             ui.checkbox(&mut self.highlight_objects, "Highlight objects")
                 .on_hover_text("Highlights the topmost object at the cursor");
             ui.checkbox(&mut self.show_bounding_box, "Bounding box (red)")
@@ -408,6 +417,8 @@ enum DemoKind {
     DiptraceRegionTest1,
     Rectangles,
     RegionNonOverlappingContours,
+    ThinLines,
+    ZeroWidthLines,
     EasyEdaUnclosedRegionTest1,
     Arcs,
     RectangularStrokes,
@@ -530,6 +541,22 @@ impl DemoApp {
                 "Region - Non-overlapping Contours",
                 include_str!("../assets/region-non-overlapping-contours.gbr"),
                 Default::default(),
+            ),
+            Demo::new(
+                DemoKind::ThinLines,
+                "Thin lines",
+                include_str!("../assets/thin-lines.gbr"),
+                Settings {
+                    // the units of this file are inches
+                    marker_radius: 0.02,
+                    ..Settings::image_settings()
+                },
+            ),
+            Demo::new(
+                DemoKind::ZeroWidthLines,
+                "Zero-width lines",
+                include_str!("../assets/zero-width-lines.gbr"),
+                Settings::image_settings(),
             ),
             Demo::new(
                 DemoKind::Arcs,
