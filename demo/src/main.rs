@@ -414,6 +414,7 @@ enum DemoKind {
     MacroRoundedRectangle,
     MacroPolygons,
     MacroPolygonsConcave,
+    MacroThermal,
     StepRepeat,
     #[allow(dead_code)]
     LocalFile,
@@ -552,6 +553,12 @@ impl DemoApp {
                 "Macro - Polygons (Concave)",
                 include_str!("../assets/macro-polygons-concave.gbr"),
                 Default::default(),
+            ),
+            Demo::new(
+                DemoKind::MacroThermal,
+                "Macro - Thermal",
+                include_str!("../assets/macro-thermal.gbr"),
+                Settings::image_settings(),
             ),
             Demo::new(
                 DemoKind::StepRepeat,

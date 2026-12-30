@@ -1,3 +1,4 @@
+use std::f64::consts::FRAC_PI_2;
 use std::ops::Add;
 use std::sync::{Arc, OnceLock};
 
@@ -222,6 +223,26 @@ impl WithBoundingBox for RingGerberPrimitive {
     }
 }
 
+impl WithBoundingBox for ThermalGerberPrimitive {
+    fn bounding_box(&self) -> BoundingBox {
+        // There's a gap every 90 degrees, so the extent is the same in every direction. If a gap is on the axis then the
+        // furthest point is on the edge of the gap, not on the circle.
+        let half_gap_angle = self.gap_angle(self.outer_radius);
+        let from_axis = self.rotation.rem_euclid(FRAC_PI_2);
+        let from_nearest_axis = from_axis.min(FRAC_PI_2 - from_axis);
+        let extent = self.outer_radius
+            * (half_gap_angle - from_nearest_axis)
+                .max(0.0)
+                .cos();
+
+        let extent = Vector2::new(extent, extent);
+        BoundingBox {
+            min: self.center - extent,
+            max: self.center + extent,
+        }
+    }
+}
+
 impl WithBoundingBox for RectangleGerberPrimitive {
     fn bounding_box(&self) -> BoundingBox {
         let Self {
@@ -261,6 +282,7 @@ impl WithBoundingBox for GerberPrimitive {
         match self {
             GerberPrimitive::Circle(primitive) => primitive.bounding_box(),
             GerberPrimitive::Ring(primitive) => primitive.bounding_box(),
+            GerberPrimitive::Thermal(primitive) => primitive.bounding_box(),
             GerberPrimitive::Rectangle(primitive) => primitive.bounding_box(),
             GerberPrimitive::Polygon(primitive) => primitive.bounding_box(),
         }
@@ -282,6 +304,7 @@ pub(crate) enum GerberPrimitive {
     Circle(CircleGerberPrimitive),
     Rectangle(RectangleGerberPrimitive),
     Ring(RingGerberPrimitive),
+    Thermal(ThermalGerberPrimitive),
     Polygon(PolygonGerberPrimitive),
 }
 
@@ -318,12 +341,35 @@ pub(crate) struct RingGerberPrimitive {
     pub exposure: Exposure,
 }
 
+/// A ring with four gaps, which aren't part of the primitive, so they don't erase anything.
+///
+/// The gap is always less than `outer_radius * sqrt(2)`, otherwise there would be nothing left.
+#[derive(Debug, Clone)]
+pub(crate) struct ThermalGerberPrimitive {
+    pub center: Point2<f64>,
+    pub outer_radius: f64,
+    pub inner_radius: f64,
+    /// Width of the gaps
+    pub gap: f64,
+    /// In radians, the gaps are on the X and Y axes when there's no rotation.
+    pub rotation: f64,
+    pub exposure: Exposure,
+}
+
+impl ThermalGerberPrimitive {
+    /// The angle between the middle and the edge of a gap, on a circle around the center.
+    pub fn gap_angle(&self, radius: f64) -> f64 {
+        (self.gap / 2.0 / radius).asin()
+    }
+}
+
 impl GerberPrimitive {
     pub fn exposure(&self) -> Exposure {
         match self {
             GerberPrimitive::Circle(primitive) => primitive.exposure,
             GerberPrimitive::Rectangle(primitive) => primitive.exposure,
             GerberPrimitive::Ring(primitive) => primitive.exposure,
+            GerberPrimitive::Thermal(primitive) => primitive.exposure,
             GerberPrimitive::Polygon(primitive) => primitive.exposure,
         }
     }
@@ -342,6 +388,15 @@ impl GerberPrimitive {
                 radius: ring.radius * scale,
                 width: ring.width * scale,
                 exposure: ring.exposure,
+            }),
+            // it's symmetrical, so mirroring only affects the angle.
+            GerberPrimitive::Thermal(thermal) => GerberPrimitive::Thermal(ThermalGerberPrimitive {
+                center: transform.apply(thermal.center),
+                outer_radius: thermal.outer_radius * scale,
+                inner_radius: thermal.inner_radius * scale,
+                gap: thermal.gap * scale,
+                rotation: transform.apply_to_angle(thermal.rotation),
+                exposure: thermal.exposure,
             }),
             GerberPrimitive::Rectangle(rectangle) if transform.is_translation_only() => {
                 GerberPrimitive::Rectangle(RectangleGerberPrimitive {

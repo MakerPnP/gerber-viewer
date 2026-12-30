@@ -454,6 +454,190 @@ fn overlapping_contours_in_a_region_are_combined() {
 }
 
 //
+// Thermals, spec 4.5.1.8
+//
+
+/// The area of the four pieces, calculated from the exact shape.
+fn thermal_area(outer_diameter: f64, inner_diameter: f64, gap: f64) -> f64 {
+    let half_gap = gap / 2.0;
+    // a quarter of a circle, without the gaps.
+    let quarter = |radius: f64| {
+        if radius <= half_gap * 2.0_f64.sqrt() {
+            return 0.0;
+        }
+        let angle = PI / 2.0 - 2.0 * (half_gap / radius).asin();
+        radius * radius * angle / 2.0 - half_gap * ((radius * radius - half_gap * half_gap).sqrt() - half_gap)
+    };
+    4.0 * (quarter(outer_diameter / 2.0) - quarter(inner_diameter / 2.0))
+}
+
+fn build_thermal(parameters: &str, commands: &str) -> GerberLayer {
+    build_layer(&format!(
+        "%AMTHERMAL*\n7,{parameters}*%\n%ADD10THERMAL*%\nD10*\n{commands}X0Y0D03*\n"
+    ))
+}
+
+#[test]
+fn thermal() {
+    // the example from the spec, but 10x larger.
+    let image = build_thermal("0,0,9.5,7.5,1.75,0.0", "")
+        .image()
+        .clone();
+
+    assert_eq!(image.shapes().len(), 4);
+    assert!(
+        image
+            .shapes()
+            .iter()
+            .all(|shape| shape.holes().is_empty())
+    );
+    assert_area(&image, thermal_area(9.5, 7.5, 1.75));
+    // the middle of each piece, and of each gap
+    assert_points(&image, &[(3.0, 3.0), (-3.0, 3.0), (-3.0, -3.0), (3.0, -3.0)], &[
+        (4.25, 0.0),
+        (0.0, 4.25),
+        (-4.25, 0.0),
+        (0.0, -4.25),
+        (0.0, 0.0),
+        (2.6, 2.6),
+        (3.4, 3.4),
+    ]);
+    // the sides of a gap are parallel
+    assert_points(&image, &[(3.8, 0.88), (4.6, 0.88)], &[(3.8, 0.87), (4.6, 0.87)]);
+    // the outer circle isn't reached on the axes, because of the gaps.
+    let extent = (4.75_f64.powi(2) - 0.875_f64.powi(2)).sqrt();
+    assert_bounding_box(image.bounding_box(), (-extent, -extent), (extent, extent));
+}
+
+/// "if the (gap thickness)*√2 ≥ (inner diameter) the inner circle disappears. This is not invalid."
+#[rstest]
+#[case::small_inner_diameter("0,0,10,1,2,0", 1.0)]
+#[case::no_inner_diameter("0,0,10,0,2,0", 0.0)]
+fn thermal_without_inner_circle(#[case] parameters: &str, #[case] inner_diameter: f64) {
+    let image = build_thermal(parameters, "")
+        .image()
+        .clone();
+
+    assert_eq!(image.shapes().len(), 4);
+    assert_area(&image, thermal_area(10.0, inner_diameter, 2.0));
+    // the pieces have a square corner
+    assert_points(
+        &image,
+        &[(1.01, 1.01), (-1.01, 1.01), (-1.01, -1.01), (1.01, -1.01)],
+        &[(0.99, 0.99), (0.0, 0.0), (3.0, 0.99)],
+    );
+}
+
+/// "The primitive is rotated around the origin of the macro definition", and "They [the gaps] rotate with the primitive"
+#[test]
+fn rotated_thermal() {
+    let image = build_thermal("20,0,10,6,2,30", "")
+        .image()
+        .clone();
+
+    assert_eq!(image.shapes().len(), 4);
+    assert_area(&image, thermal_area(10.0, 6.0, 2.0));
+    let center = (20.0 * 30.0_f64.to_radians().cos(), 10.0);
+    let at = |angle: f64| {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        (center.0 + 4.0 * cos, center.1 + 4.0 * sin)
+    };
+    assert_points(&image, &[at(75.0), at(165.0), at(255.0), at(345.0)], &[
+        at(30.0),
+        at(120.0),
+        at(210.0),
+        at(300.0),
+        center,
+    ]);
+    // none of the gaps are on an axis
+    assert_bounding_box(image.bounding_box(), (center.0 - 5.0, 5.0), (center.0 + 5.0, 15.0));
+}
+
+/// The bounding box of the object is calculated from the parameters, it must match the image for every angle.
+#[rstest]
+fn thermal_bounding_box(#[values(0, 5, 11, 12, 30, 45, 80, 89, 90, 135, -10, 725)] angle: i32) {
+    let layer = build_thermal(&format!("3,4,10,6,2,{angle}"), "");
+
+    let expected = layer.image().bounding_box();
+    assert_bounding_box(
+        layer.objects()[0].bounding_box(),
+        (expected.min.x, expected.min.y),
+        (expected.max.x, expected.max.y),
+    );
+}
+
+#[test]
+fn transformed_thermal() {
+    // mirrored, then rotated.
+    let image = build_thermal("0,0,10,6,2,20", "%LMX*%\n%LR50*%\n%LS2*%\n")
+        .image()
+        .clone();
+
+    assert_area(&image, 4.0 * thermal_area(10.0, 6.0, 2.0));
+    // the gap at 20 degrees is moved to 160, and then to 210.
+    let at = |angle: f64| {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        (8.0 * cos, 8.0 * sin)
+    };
+    assert_points(&image, &[at(75.0), at(165.0), at(255.0), at(345.0)], &[
+        at(30.0),
+        at(120.0),
+        at(210.0),
+        at(300.0),
+    ]);
+}
+
+/// The gaps, and the center, aren't part of the thermal, so they don't erase other primitives of the same macro.
+#[test]
+fn thermal_does_not_erase_other_primitives() {
+    let layer = build_layer(
+        "%AMTHERMAL*\n21,1,20,1,0,0,0*\n7,0,0,10,6,2,0*%\n%ADD10THERMAL*%\n%ADD11R,30X30*%\nD11*\nX0Y0D03*\n%LPC*%\nD10*\nX0Y0D03*\n",
+    );
+
+    let thermal = &layer.objects()[1];
+    // in the gap
+    let primitives = thermal.macro_primitives_at(Point2::new(4.0, 0.0));
+    assert_eq!(primitives.len(), 1);
+    assert_eq!(primitives[0].content_index, 0);
+    let primitives = thermal.macro_primitives_at(Point2::new(3.0, 3.0));
+    assert_eq!(primitives.len(), 1);
+    assert_eq!(primitives[0].content_index, 1);
+
+    // cleared by the line, and the thermal, but not by the gaps
+    assert_points(layer.image(), &[(4.0, 0.8), (0.0, 4.0), (0.0, 0.8), (2.0, 1.0)], &[
+        (0.0, 0.0),
+        (4.0, 0.0),
+        (9.0, 0.0),
+        (3.0, 3.0),
+    ]);
+    assert_area(layer.image(), 900.0 - 20.0 - thermal_area(10.0, 6.0, 2.0));
+}
+
+#[test]
+fn thermal_without_gaps_is_a_ring() {
+    let image = build_thermal("0,0,10,6,0,30", "")
+        .image()
+        .clone();
+
+    assert_eq!(image.shapes().len(), 1);
+    assert_eq!(image.shapes()[0].holes().len(), 1);
+    assert_area(&image, PI * (25.0 - 9.0));
+}
+
+#[rstest]
+#[case::gap_too_large("0,0,10,6,7.08,0")]
+#[case::inner_diameter_too_large("0,0,10,10,1,0")]
+#[case::negative_inner_diameter("0,0,10,-1,1,0")]
+#[case::negative_gap("0,0,10,6,-1,0")]
+fn invalid_thermals_are_ignored(#[case] parameters: &str) {
+    assert!(
+        build_thermal(parameters, "")
+            .image()
+            .is_empty()
+    );
+}
+
+//
 // Blocks
 //
 

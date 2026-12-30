@@ -7,7 +7,7 @@
 //! complete, so rounding errors do not accumulate as objects are combined.
 
 use std::collections::HashMap;
-use std::f64::consts::{FRAC_PI_2, PI};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI};
 use std::sync::Arc;
 
 use gerber_types::{Polarity, Unit};
@@ -21,7 +21,7 @@ use nalgebra::{Point2, Vector2};
 use crate::geometry::{BoundingBox, flatten_arc_interior, flatten_circle, flatten_contour};
 #[cfg(feature = "egui")]
 use crate::image_mesh::{ImageMesh, MeshOptions};
-use crate::layer::{GerberPrimitive, WithBoundingBox};
+use crate::layer::{GerberPrimitive, ThermalGerberPrimitive, WithBoundingBox};
 use crate::objects::{
     ArcStroke, ContourSegment, DrawStroke, FlashAperture, GraphicalObject, ObjectShape, ObjectTransform,
 };
@@ -649,6 +649,7 @@ impl ObjectTracer {
                 self.trace_outline(vec![min, Point2::new(max.x, min.y), max, Point2::new(min.x, max.y)])
             }
             GerberPrimitive::Ring(ring) => self.trace_ring(ring.center, ring.radius, ring.width),
+            GerberPrimitive::Thermal(thermal) => self.trace_thermal(thermal),
             GerberPrimitive::Polygon(polygon) => self.trace_outline(
                 polygon
                     .vertices
@@ -691,6 +692,55 @@ impl ObjectTracer {
             });
 
         outer.into_iter().chain(inner).collect()
+    }
+
+    /// Four separate contours, one between each of the gaps.
+    fn trace_thermal(&self, thermal: &ThermalGerberPrimitive) -> Vec<GridContour> {
+        let ThermalGerberPrimitive {
+            center,
+            outer_radius,
+            inner_radius,
+            gap,
+            rotation,
+            ..
+        } = *thermal;
+
+        if gap <= 0.0 {
+            return self.trace_ring(center, (outer_radius + inner_radius) / 2.0, outer_radius - inner_radius);
+        }
+
+        // Where the edges of two gaps cross. The inner circle disappears when it doesn't reach this.
+        let corner_radius = gap * FRAC_1_SQRT_2;
+
+        (0..4)
+            .filter_map(|quadrant| {
+                let start_angle = rotation + quadrant as f64 * FRAC_PI_2;
+                let edge = |radius: f64| {
+                    let gap_angle = thermal.gap_angle(radius);
+                    self.flatten_arc(radius, start_angle + gap_angle, FRAC_PI_2 - 2.0 * gap_angle)
+                };
+                let inner = match inner_radius > corner_radius {
+                    true => edge(inner_radius),
+                    false => vec![to_vertex(start_angle + FRAC_PI_4, corner_radius)],
+                };
+
+                let contour = edge(outer_radius)
+                    .into_iter()
+                    .chain(inner.into_iter().rev())
+                    .map(self.offset_from(center))
+                    .collect();
+                counter_clockwise(contour)
+            })
+            .collect()
+    }
+
+    /// Includes both ends of the arc. The vertices are relative to the center.
+    fn flatten_arc(&self, radius: f64, start_angle: f64, sweep_angle: f64) -> Vec<Vector2<f64>> {
+        [to_vertex(start_angle, radius)]
+            .into_iter()
+            .chain(flatten_arc_interior(radius, start_angle, sweep_angle, self.tolerance))
+            .chain([to_vertex(start_angle + sweep_angle, radius)])
+            .collect()
     }
 
     /// Each draw must start where the previous one ended, and have the same width.
@@ -779,25 +829,15 @@ impl ObjectTracer {
 
         // Everything between the start and end angles, which is within `half_width` of the arc.
         let half_width = width / 2.0;
-        let to_vertex = |angle: f64, radius: f64| Vector2::new(angle.cos(), angle.sin()) * radius;
-        let edge = |radius: f64| {
-            [to_vertex(arc.start_angle, radius)]
-                .into_iter()
-                .chain(flatten_arc_interior(
-                    radius,
-                    arc.start_angle,
-                    arc.sweep_angle,
-                    self.tolerance,
-                ))
-                .chain([to_vertex(arc.end_angle(), radius)])
-        };
+        let edge = |radius: f64| self.flatten_arc(radius, arc.start_angle, arc.sweep_angle);
 
         let inner_radius = arc.radius - half_width;
         let inner: Vec<_> = match inner_radius > 0.0 {
-            true => edge(inner_radius).collect(),
+            true => edge(inner_radius),
             false => vec![Vector2::new(0.0, 0.0)],
         };
         let sector = edge(arc.radius + half_width)
+            .into_iter()
             .chain(inner.into_iter().rev())
             .map(self.offset_from(arc.center))
             .collect();
@@ -836,6 +876,10 @@ impl ObjectTracer {
             .flatten()
             .collect()
     }
+}
+
+fn to_vertex(angle: f64, radius: f64) -> Vector2<f64> {
+    Vector2::new(angle.cos(), angle.sin()) * radius
 }
 
 /// The positions where edges cross are rounded to the grid, which can result in holes that are narrower than the grid.
@@ -1082,6 +1126,15 @@ mod painters_algorithm_tests {
                 (0.0..=rectangle.width).contains(&offset.x) && (0.0..=rectangle.height).contains(&offset.y)
             }
             GerberPrimitive::Ring(ring) => (distance(ring.center, point) - ring.radius).abs() <= ring.width / 2.0,
+            GerberPrimitive::Thermal(thermal) => {
+                let offset = point - thermal.center;
+                let (sin, cos) = thermal.rotation.sin_cos();
+                let x = offset.x * cos + offset.y * sin;
+                let y = offset.y * cos - offset.x * sin;
+
+                (thermal.inner_radius..=thermal.outer_radius).contains(&x.hypot(y))
+                    && x.abs().min(y.abs()) >= thermal.gap / 2.0
+            }
             GerberPrimitive::Polygon(polygon) => is_inside_contour(&polygon.vertices, point - polygon.center.coords),
         }
     }

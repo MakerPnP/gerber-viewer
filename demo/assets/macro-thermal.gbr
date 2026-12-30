@@ -1,0 +1,73 @@
+G04 Thermal macro primitives, spec 4.5.1.8*
+%FSLAX46Y46*%
+%MOMM*%
+G01*
+
+%AMThermal*
+0 $1 Outer diameter*
+0 $2 Inner diameter*
+0 $3 Gap*
+0 $4 Rotation*
+7,0,0,$1,$2,$3,$4*%
+
+G04 The example from the spec, 10x larger*
+%ADD10Thermal,9.5X7.5X1.75X0*%
+D10*
+X000000000Y000000000D03*
+
+G04 Rotated*
+%ADD11Thermal,9.5X7.5X1.75X45*%
+D11*
+X012000000Y000000000D03*
+
+G04 The inner circle disappears when the gaps are large*
+%ADD12Thermal,9.5X2X1.75X0*%
+D12*
+X024000000Y000000000D03*
+%ADD13Thermal,9.5X0X4X15*%
+D13*
+X036000000Y000000000D03*
+
+G04 The gaps do not erase the primitives beneath them*
+%AMThermalOnLines*
+21,1,9.5,0.5,0,0,0*
+21,1,0.5,9.5,0,0,0*
+7,0,0,9.5,6,2,0*%
+%ADD14ThermalOnLines*%
+D14*
+X000000000Y-012000000D03*
+
+G04 Rotation is around the origin of the macro, so this makes a circle of thermals*
+%AMThermals*
+7,3,0,3,1.8,0.6,0*
+7,3,0,3,1.8,0.6,72*
+7,3,0,3,1.8,0.6,144*
+7,3,0,3,1.8,0.6,216*
+7,3,0,3,1.8,0.6,288*%
+%ADD15Thermals*%
+D15*
+X012000000Y-012000000D03*
+
+G04 Transformations*
+%LMX*%
+%LR30*%
+%LS0.75*%
+D15*
+X024000000Y-012000000D03*
+%LMN*%
+%LR0*%
+%LS1*%
+
+G04 A pad which is connected to a copper area*
+%ADD16R,10X10*%
+%ADD17C,3*%
+D16*
+X036000000Y-012000000D03*
+%LPC*%
+D10*
+X036000000Y-012000000D03*
+D17*
+X036000000Y-012000000D03*
+%LPD*%
+
+M02*

@@ -18,6 +18,7 @@ Possible log types:
 - [added] Added `GerberLayer::prepare_for_rendering`, so that the UI isn't blocked when a layer is first rendered.
 - [added] Added `GerberLayer::with_image_options`, to specify the tolerance used when curves are converted to lines.
 - [added] Support for object mirroring, rotation and scaling (LM, LR, LS).
+- [added] Support for thermal macro primitives.
 - [added] Find the gerber commands that drew or cleared a position, using `GerberLayer::objects_at`. Can be filtered by the
   kind of object and by polarity. See `GerberObject` for the available information.
 - [added] Added `GerberRenderer::paint_object`, to highlight an object.

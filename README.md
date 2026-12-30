@@ -101,6 +101,7 @@ The list of supported features will be improved as developer time permits, if yo
 | ✅         | Circle primitive                     |                                     |
 | ✅         | Concave and convex polygon primitive |                                     |
 | ✅         | Outline primitive                    |                                     |
+| ✅         | Thermal primitive                    |                                     |
 | ✅         | Linear plotting (G01)                |                                     |
 | ✅         | Circle apertures with holes          |                                     |
 | ✅         | Circular plotting (G02/G03)          | Currently only with circle aperture |
@@ -119,12 +120,6 @@ The list of supported features will be improved as developer time permits, if yo
 | ✅         | X/Y Offset of layer                        |
 | ✅         | Contours of the final image                |
 | ✅         | Finding and highlighting objects           |
-
-### Currently unupported gerber features
-
-| Supported | Feature                              | Notes                                   |
-|-----------|--------------------------------------|-----------------------------------------|
-| ❌         | Thermal primitive                    |                                         |
 
 ### Unsupported deprecated features
 

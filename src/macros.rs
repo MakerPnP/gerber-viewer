@@ -1,5 +1,7 @@
 //! Conversion of aperture macros into primitives
 
+use std::f64::consts::FRAC_1_SQRT_2;
+
 use gerber_types::{ApertureMacro, MacroContent, MacroDecimal, VariableDefinition};
 use log::{error, trace, warn};
 use nalgebra::Point2;
@@ -8,7 +10,8 @@ use crate::expressions::{
     ExpressionEvaluationError, MacroContext, evaluate_expression, macro_boolean_to_bool, macro_decimal_pair_to_f64,
     macro_decimal_to_f64, macro_integer_to_u32,
 };
-use crate::layer::{CircleGerberPrimitive, GerberPrimitive, PolygonGerberPrimitive};
+use crate::layer::{CircleGerberPrimitive, GerberPrimitive, PolygonGerberPrimitive, ThermalGerberPrimitive};
+use crate::types::Exposure;
 
 /// Returns the primitives, in order, relative to the macro's origin.
 ///
@@ -292,9 +295,39 @@ fn process_content(
             error!("Moire not supported");
             Ok(None)
         }
-        MacroContent::Thermal(_) => {
-            error!("Moire not supported");
-            Ok(None)
+        MacroContent::Thermal(thermal) => {
+            let (center_x, center_y) = macro_decimal_pair_to_f64(&thermal.center, macro_context)?;
+            let outer_diameter = macro_decimal_to_f64(&thermal.outer_diameter, macro_context)?;
+            let inner_diameter = macro_decimal_to_f64(&thermal.inner_diameter, macro_context)?;
+            let gap = macro_decimal_to_f64(&thermal.gap, macro_context)?;
+            let rotation_radians = macro_decimal_to_f64(&thermal.angle, macro_context)?.to_radians();
+
+            let is_valid = inner_diameter >= 0.0
+                && outer_diameter > inner_diameter
+                && gap >= 0.0
+                && gap < outer_diameter * FRAC_1_SQRT_2;
+            if !is_valid {
+                warn!(
+                    "Invalid thermal. outer diameter: {}, inner diameter: {}, gap: {}",
+                    outer_diameter, inner_diameter, gap
+                );
+                return Ok(None);
+            }
+
+            // Rotation is around the macro origin (0,0), not the center of the thermal
+            let (sin_theta, cos_theta) = rotation_radians.sin_cos();
+            let rotated_center_x = center_x * cos_theta - center_y * sin_theta;
+            let rotated_center_y = center_x * sin_theta + center_y * cos_theta;
+
+            Ok(Some(GerberPrimitive::Thermal(ThermalGerberPrimitive {
+                center: Point2::new(rotated_center_x, rotated_center_y),
+                outer_radius: outer_diameter / 2.0,
+                inner_radius: inner_diameter / 2.0,
+                gap,
+                rotation: rotation_radians,
+                // Spec 4.5.1.8 "Exposure is always on"
+                exposure: Exposure::Add,
+            })))
         }
         MacroContent::VariableDefinition(VariableDefinition {
             number,
