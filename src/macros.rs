@@ -8,13 +8,15 @@ use crate::expressions::{
     ExpressionEvaluationError, MacroContext, evaluate_expression, macro_boolean_to_bool, macro_decimal_pair_to_f64,
     macro_decimal_to_f64, macro_integer_to_u32,
 };
-use crate::layer::{CircleGerberPrimitive, GerberPolygon, GerberPrimitive};
+use crate::layer::{CircleGerberPrimitive, GerberPrimitive, PolygonGerberPrimitive};
 
 /// Returns the primitives, in order, relative to the macro's origin.
+///
+/// Each one has the index of the macro's content that it was created from, since not all content results in a primitive.
 pub(crate) fn build_macro_primitives(
     macro_def: &ApertureMacro,
     args: &Option<Vec<MacroDecimal>>,
-) -> Vec<GerberPrimitive> {
+) -> Vec<(usize, GerberPrimitive)> {
     let mut macro_context = MacroContext::default();
 
     //
@@ -64,14 +66,14 @@ pub(crate) fn build_macro_primitives(
 
     let mut primitives = vec![];
 
-    for content in &macro_def.content {
+    for (index, content) in macro_def.content.iter().enumerate() {
         trace!("macro_content: {:?}", content);
 
         match process_content(content, &mut macro_context) {
             Err(cause) => {
                 error!("Error processing macro content: {:?}, cause: {}", content, cause);
             }
-            Ok(Some(primitive)) => primitives.push(primitive),
+            Ok(Some(primitive)) => primitives.push((index, primitive)),
             Ok(None) => {}
         }
     }
@@ -161,7 +163,7 @@ fn process_content(
                 .map(|&(x, y)| Point2::new(x - center_x, y - center_y))
                 .collect();
 
-            Ok(Some(GerberPrimitive::new_polygon(GerberPolygon {
+            Ok(Some(GerberPrimitive::Polygon(PolygonGerberPrimitive {
                 center: Point2::new(center_x, center_y),
                 vertices,
                 exposure: macro_boolean_to_bool(&vector_line.exposure, macro_context)?.into(),
@@ -201,7 +203,7 @@ fn process_content(
             let rotated_center_x = center_x * cos_theta - center_y * sin_theta;
             let rotated_center_y = center_x * sin_theta + center_y * cos_theta;
 
-            Ok(Some(GerberPrimitive::new_polygon(GerberPolygon {
+            Ok(Some(GerberPrimitive::Polygon(PolygonGerberPrimitive {
                 center: Point2::new(rotated_center_x, rotated_center_y),
                 vertices,
                 exposure: macro_boolean_to_bool(&center_line.exposure, macro_context)?.into(),
@@ -245,7 +247,7 @@ fn process_content(
                     .collect();
             }
 
-            Ok(Some(GerberPrimitive::new_polygon(GerberPolygon {
+            Ok(Some(GerberPrimitive::Polygon(PolygonGerberPrimitive {
                 center: Point2::new(0.0, 0.0), // The flash operation will move this to final position
                 vertices,
                 exposure: macro_boolean_to_bool(&outline.exposure, macro_context)?.into(),
@@ -280,7 +282,7 @@ fn process_content(
             let rotated_center_x = center.0 * cos_theta - center.1 * sin_theta;
             let rotated_center_y = center.0 * sin_theta + center.1 * cos_theta;
 
-            Ok(Some(GerberPrimitive::new_polygon(GerberPolygon {
+            Ok(Some(GerberPrimitive::Polygon(PolygonGerberPrimitive {
                 center: Point2::new(rotated_center_x, rotated_center_y),
                 vertices,
                 exposure: macro_boolean_to_bool(&polygon.exposure, macro_context)?.into(),

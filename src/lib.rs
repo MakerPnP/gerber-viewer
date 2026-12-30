@@ -4,6 +4,7 @@ mod geometry;
 mod image;
 #[cfg(feature = "egui")]
 mod image_mesh;
+mod inspect;
 mod interpreter;
 mod layer;
 mod macros;
@@ -31,7 +32,9 @@ pub use gerber_parser;
 #[cfg(feature = "types")]
 pub use gerber_types;
 pub use image::*;
+pub use inspect::*;
 pub use layer::*;
+pub use objects::ApertureTransformation;
 #[cfg(feature = "egui")]
 pub use renderer::*;
 pub use spacial::*;

@@ -45,6 +45,11 @@ impl BoundingBox {
         self.eq(&BoundingBox::default())
     }
 
+    /// Points on the edges are included.
+    pub fn contains(&self, point: Point2<f64>) -> bool {
+        (self.min.x..=self.max.x).contains(&point.x) && (self.min.y..=self.max.y).contains(&point.y)
+    }
+
     pub fn width(&self) -> f64 {
         self.max.x - self.min.x
     }

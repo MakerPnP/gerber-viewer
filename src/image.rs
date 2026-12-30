@@ -112,12 +112,7 @@ impl ImageShape {
 
     /// Returns true if the point is in the filled area, i.e. not in a hole.
     pub fn contains(&self, point: Point2<f64>) -> bool {
-        let BoundingBox {
-            min,
-            max,
-        } = &self.bounding_box;
-
-        if point.x < min.x || point.x > max.x || point.y < min.y || point.y > max.y {
+        if !self.bounding_box.contains(point) {
             return false;
         }
 
@@ -187,13 +182,7 @@ impl GerberImage {
             .map(object_extent)
             .collect();
 
-        let extent = extents
-            .iter()
-            .copied()
-            .filter(|extent| extent.is_finite())
-            .fold(0.0, f64::max);
-
-        let grid = Grid::new(unit, extent);
+        let grid = Grid::for_extents(unit, &extents);
         let mut tracer = ObjectTracer {
             grid,
             tolerance: options.curve_tolerance_in(unit),
@@ -319,6 +308,17 @@ impl Grid {
         Self {
             scale,
         }
+    }
+
+    /// * `extents` see [`object_extent`]
+    fn for_extents(unit: Unit, extents: &[f64]) -> Self {
+        let extent = extents
+            .iter()
+            .copied()
+            .filter(|extent| extent.is_finite())
+            .fold(0.0, f64::max);
+
+        Self::new(unit, extent)
     }
 
     fn snap(&self, point: Point2<f64>) -> GridPoint {
@@ -494,6 +494,59 @@ fn is_connected(a: &GraphicalObject, b: &GraphicalObject, grid: &Grid) -> bool {
     a.polarity == b.polarity && draw_a.width == draw_b.width && grid.snap(draw_a.end) == grid.snap(draw_b.start)
 }
 
+/// Creates images of individual objects, using the same process and precision that's used to create the final image.
+#[derive(Debug)]
+pub(crate) struct ObjectImager {
+    grid: Grid,
+    tolerance: f64,
+    unit: Unit,
+}
+
+impl ObjectImager {
+    /// * `objects` all of the objects in the final image.
+    /// * `curve_tolerance` in gerber units.
+    pub fn new(objects: &[GraphicalObject], unit: Unit, curve_tolerance: f64) -> Self {
+        let extents: Vec<f64> = objects
+            .iter()
+            .map(object_extent)
+            .collect();
+
+        Self {
+            grid: Grid::for_extents(unit, &extents),
+            tolerance: curve_tolerance,
+            unit,
+        }
+    }
+
+    /// The area which is affected by the object, regardless of its polarity.
+    pub fn object_image(&self, object: &GraphicalObject) -> GerberImage {
+        self.create_image(|tracer| match object_extent(object).is_finite() {
+            true => tracer.trace(&[object]),
+            // see `GerberImage::from_objects`
+            false => Vec::new(),
+        })
+    }
+
+    /// The area which is affected by a single primitive of an aperture, regardless of its exposure.
+    pub fn primitive_image(&self, primitive: &GerberPrimitive, transform: &ObjectTransform) -> GerberImage {
+        self.create_image(|tracer| tracer.trace_primitive(&primitive.transformed(transform)))
+    }
+
+    fn create_image(&self, trace: impl FnOnce(&mut ObjectTracer) -> Vec<GridContour>) -> GerberImage {
+        let mut tracer = ObjectTracer {
+            grid: self.grid,
+            tolerance: self.tolerance,
+            flashes: HashMap::new(),
+        };
+        let contours = trace(&mut tracer);
+        let is_blank = contours.is_empty();
+
+        let mut film = Film::default();
+        film.expose(Polarity::Dark, contours);
+        GerberImage::from_film(film, &self.grid, is_blank, self.unit)
+    }
+}
+
 /// Converts objects into contours, which are suitable for [`Film::expose`].
 struct ObjectTracer {
     grid: Grid,
@@ -595,20 +648,10 @@ impl ObjectTracer {
                 let max = min + Vector2::new(rectangle.width, rectangle.height);
                 self.trace_outline(vec![min, Point2::new(max.x, min.y), max, Point2::new(min.x, max.y)])
             }
-            GerberPrimitive::Line(line) => self
-                .trace_draws([DrawStroke {
-                    start: line.start,
-                    end: line.end,
-                    width: line.width,
-                }])
-                .into_iter()
-                .collect(),
-            // The only arcs used by apertures are rings
-            GerberPrimitive::Arc(arc) => self.trace_ring(arc.center, arc.radius, arc.width),
+            GerberPrimitive::Ring(ring) => self.trace_ring(ring.center, ring.radius, ring.width),
             GerberPrimitive::Polygon(polygon) => self.trace_outline(
                 polygon
-                    .geometry
-                    .relative_vertices
+                    .vertices
                     .iter()
                     .map(|vertex| polygon.center + vertex.coords)
                     .collect(),
@@ -1038,11 +1081,8 @@ mod painters_algorithm_tests {
                 let offset = point - rectangle.origin;
                 (0.0..=rectangle.width).contains(&offset.x) && (0.0..=rectangle.height).contains(&offset.y)
             }
-            GerberPrimitive::Arc(ring) => (distance(ring.center, point) - ring.radius).abs() <= ring.width / 2.0,
-            GerberPrimitive::Polygon(polygon) => {
-                is_inside_contour(&polygon.geometry.relative_vertices, point - polygon.center.coords)
-            }
-            GerberPrimitive::Line(_) => unreachable!("not used by apertures"),
+            GerberPrimitive::Ring(ring) => (distance(ring.center, point) - ring.radius).abs() <= ring.width / 2.0,
+            GerberPrimitive::Polygon(polygon) => is_inside_contour(&polygon.vertices, point - polygon.center.coords),
         }
     }
 

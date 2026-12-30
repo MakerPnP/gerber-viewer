@@ -132,12 +132,27 @@ fn bounding_box_excludes_cleared_areas() {
     assert_bounding_box(layer.bounding_box(), (-5.0, -5.0), (0.0, 5.0));
 }
 
-#[test]
-fn zero_width_draws_have_a_bounding_box_but_no_image() {
-    let layer = build_layer("%ADD10C,0*%\nD10*\nX0Y0D02*\nX5000000Y3000000D01*\n");
+/// Some files only use zero-width apertures, e.g. for outlines.
+#[rstest]
+#[case::draw("X1000000Y2000000D02*\nX5000000Y3000000D01*\n", (1.0, 2.0), (5.0, 3.0))]
+#[case::draws("X1000000Y2000000D02*\nX5000000D01*\nX3000000Y-4000000D01*\n", (1.0, -4.0), (5.0, 2.0))]
+#[case::flashes("X1000000Y2000000D03*\nX5000000Y3000000D03*\n", (1.0, 2.0), (5.0, 3.0))]
+#[case::region("G36*\nX1000000Y2000000D02*\nX5000000Y3000000D01*\nX1000000Y2000000D01*\nG37*\n", (1.0, 2.0), (5.0, 3.0))]
+// a quarter of a circle, centered at 0,0
+#[case::arc("G03*\nX5000000Y0D02*\nX0Y5000000I-5000000J0D01*\n", (0.0, 0.0), (5.0, 5.0))]
+// goes the long way around, so it includes the extremes of the circle
+#[case::long_arc("G02*\nX3000000Y4000000D02*\nX-3000000Y4000000I-3000000J-4000000D01*\n", (-5.0, -5.0), (5.0, 4.0))]
+#[case::full_circle("G03*\nX6000000Y0D02*\nX6000000Y0I-5000000J0D01*\n", (-4.0, -5.0), (6.0, 5.0))]
+#[case::block("%SRX2Y1I10J0*%\nX1000000Y2000000D02*\nX5000000Y3000000D01*\n%SR*%\n", (1.0, 2.0), (15.0, 3.0))]
+fn objects_without_an_area_have_a_bounding_box_but_no_image(
+    #[case] commands: &str,
+    #[case] min: (f64, f64),
+    #[case] max: (f64, f64),
+) {
+    let layer = build_layer(&format!("%ADD10C,0*%\nD10*\n{commands}"));
 
     assert!(layer.image().is_empty());
-    assert_bounding_box(layer.try_bounding_box().unwrap(), (0.0, 0.0), (5.0, 3.0));
+    assert_bounding_box(layer.try_bounding_box().unwrap(), min, max);
 }
 
 //
@@ -275,6 +290,122 @@ fn full_circle_arc() {
 
     assert_area(&image, PI * (121.0 - 81.0));
     assert_eq!(image.shapes()[0].holes().len(), 1);
+}
+
+/// Angles are in degrees, a sweep of 360 is a full circle.
+#[rstest]
+#[case::full_circle((0.0, 0.0), 100.0, 1.0, 0.0, 360.0)]
+#[case::full_circle_with_offset((5.0, 10.0), 100.0, 0.5, 0.0, 360.0)]
+#[case::full_circle_clockwise((5.0, 10.0), 100.0, 0.5, 90.0, -360.0)]
+#[case::zero_radius((0.0, 0.0), 0.0, 1.0, 0.0, 360.0)]
+#[case::zero_radius_with_offset((10.0, 10.0), 0.0, 1.0, 0.0, 360.0)]
+#[case::quarter_1((5.0, 5.0), 10.0, 0.5, 0.0, 90.0)]
+#[case::quarter_2((5.0, 5.0), 10.0, 0.5, 90.0, 90.0)]
+#[case::quarter_3((5.0, 5.0), 10.0, 0.5, 180.0, 90.0)]
+#[case::quarter_4((5.0, 5.0), 10.0, 0.5, 270.0, 90.0)]
+#[case::quarter_with_offset((15.0, -10.0), 5.0, 0.3, 0.0, 90.0)]
+#[case::clockwise_eighth((5.0, 5.0), 10.0, 0.5, 45.0, -45.0)]
+#[case::clockwise_quarter((5.0, 5.0), 10.0, 0.5, 90.0, -90.0)]
+#[case::clockwise_half((5.0, 5.0), 10.0, 0.5, 180.0, -180.0)]
+#[case::three_quarters((5.0, 5.0), 10.0, 0.5, 45.0, 270.0)]
+fn arc_area_position_and_bounding_box(
+    #[case] (center_x, center_y): (f64, f64),
+    #[case] radius: f64,
+    #[case] width: f64,
+    #[case] start: f64,
+    #[case] sweep: f64,
+) {
+    let position = |angle: f64, radius: f64| {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        (center_x + radius * cos, center_y + radius * sin)
+    };
+    let number = |value: f64| (value * 1_000_000.0).round() as i64;
+
+    let (start_x, start_y) = position(start, radius);
+    let (end_x, end_y) = position(start + sweep, radius);
+    let image = build_image(&format!(
+        "%ADD10C,{width}*%\nD10*\n{direction}*\nX{}Y{}D02*\nX{}Y{}I{}J{}D01*\n",
+        number(start_x),
+        number(start_y),
+        number(end_x),
+        number(end_y),
+        number(center_x - start_x),
+        number(center_y - start_y),
+        direction = if sweep > 0.0 { "G03" } else { "G02" },
+    ));
+
+    let is_full_circle = sweep.abs() == 360.0;
+    let half_width = width / 2.0;
+    let round_ends = match is_full_circle && radius > 0.0 {
+        true => 0.0,
+        false => PI * half_width * half_width,
+    };
+    assert_eq!(image.shapes().len(), 1);
+    assert_area(&image, sweep.abs().to_radians() * radius * width + round_ends);
+
+    // The area is everything within half of the width from the arc.
+    let along_the_arc = || (0..=360).map(|step| start + sweep * step as f64 / 360.0);
+    for angle in along_the_arc() {
+        assert_points(
+            &image,
+            &[
+                position(angle, radius),
+                position(angle, radius + half_width * 0.95),
+                position(angle, radius - half_width * 0.95),
+            ],
+            &[position(angle, radius + half_width * 1.05)],
+        );
+        if radius > 0.0 {
+            assert_points(&image, &[], &[position(angle, radius - half_width * 1.05)]);
+        }
+    }
+    if !is_full_circle {
+        // opposite the middle of the arc
+        assert_points(&image, &[], &[position(start + sweep / 2.0 + 180.0, radius)]);
+    }
+
+    let (mut min, mut max) = ((f64::MAX, f64::MAX), (f64::MIN, f64::MIN));
+    for (x, y) in along_the_arc().map(|angle| position(angle, radius)) {
+        min = (min.0.min(x - half_width), min.1.min(y - half_width));
+        max = (max.0.max(x + half_width), max.1.max(y + half_width));
+    }
+    assert_bounding_box(image.bounding_box(), min, max);
+}
+
+/// Alternates between lines and arcs, each one starts where the previous one ended.
+#[test]
+fn rounded_rectangle_outline() {
+    let image = build_image(
+        "%ADD12C,0.1*%\nD12*\nX5000000Y15000000D02*\n\
+        G03*\nX0Y10000000I0J-5000000D01*\nG01*\nY5000000D01*\n\
+        G03*\nX5000000Y0I5000000J0D01*\nG01*\nX15000000D01*\n\
+        G03*\nX20000000Y5000000I0J5000000D01*\nG01*\nY10000000D01*\n\
+        G03*\nX15000000Y15000000I-5000000J0D01*\nG01*\nX5000000D01*\n",
+    );
+
+    assert_eq!(image.shapes().len(), 1);
+    assert_eq!(image.shapes()[0].holes().len(), 1);
+    // the length of the lines, and a full circle, multiplied by the width
+    assert_area(&image, (2.0 * 10.0 + 2.0 * 5.0 + 2.0 * PI * 5.0) * 0.1);
+    assert_bounding_box(image.bounding_box(), (-0.05, -0.05), (20.05, 15.05));
+
+    // the middle of each line
+    assert_points(&image, &[(0.0, 7.5), (10.0, 0.0), (20.0, 7.5), (10.0, 15.0)], &[(
+        10.0, 7.5,
+    )]);
+    // the middle of each corner, the corners of the rectangle itself are not filled.
+    for (center, direction, corner) in [
+        ((5.0, 5.0), (-1.0, -1.0), (0.0, 0.0)),
+        ((15.0, 5.0), (1.0, -1.0), (20.0, 0.0)),
+        ((15.0, 10.0), (1.0, 1.0), (20.0, 15.0)),
+        ((5.0, 10.0), (-1.0, 1.0), (0.0, 15.0)),
+    ] {
+        let at = |radius: f64| {
+            let offset = radius * std::f64::consts::FRAC_1_SQRT_2;
+            (center.0 + direction.0 * offset, center.1 + direction.1 * offset)
+        };
+        assert_points(&image, &[at(4.96), at(5.0), at(5.04)], &[at(4.94), at(5.06), corner]);
+    }
 }
 
 /// A stroke that is wider than the arc's diameter must not have a hole.

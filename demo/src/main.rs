@@ -9,17 +9,13 @@ use gerber_viewer::BoundingBox;
 use gerber_viewer::GerberTransform;
 use gerber_viewer::gerber_parser::parse;
 use gerber_viewer::{
-    GerberLayer, GerberRenderer, RenderConfiguration, ToPosition, UiState, ViewState, draw_arrow, draw_crosshair,
-    draw_marker, draw_outline,
+    GerberLayer, GerberObject, GerberRenderer, HighlightStyle, ObjectKinds, PolarityFilter, RenderConfiguration,
+    ToPosition, UiState, ViewState, draw_arrow, draw_crosshair, draw_marker, draw_outline,
 };
 use nalgebra::{Point2, Vector2, Vector3};
 
 #[derive(Clone, Copy, Debug)]
 struct Settings {
-    use_unique_shape_colors: bool,
-    use_vertex_numbering: bool,
-    use_shape_numbering: bool,
-    use_shape_bboxes: bool,
     zoom_factor: f32,
     rotation_speed_deg_per_sec: f32,
     initial_rotation: f32,
@@ -42,10 +38,6 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            use_unique_shape_colors: true,
-            use_vertex_numbering: false,
-            use_shape_numbering: false,
-            use_shape_bboxes: false,
             zoom_factor: 1.0,
             rotation_speed_deg_per_sec: 0.0,
             initial_rotation: 0.0_f32.to_radians(),
@@ -63,7 +55,6 @@ impl Default for Settings {
 impl Settings {
     fn primary_demo_settings() -> Self {
         Self {
-            use_unique_shape_colors: true,
             zoom_factor: 0.50,
             rotation_speed_deg_per_sec: 45.0,
             initial_rotation: 45.0_f32.to_radians(),
@@ -80,10 +71,9 @@ impl Settings {
         }
     }
 
-    /// Show the final image, instead of the individual shapes that were used to create it.
+    /// Leaves some space around the image.
     fn image_settings() -> Self {
         Self {
-            use_unique_shape_colors: false,
             zoom_factor: 0.75,
 
             ..Default::default()
@@ -106,6 +96,9 @@ struct GerberViewerInstance {
 
     gerber_layer: GerberLayer,
     renderer_configuration: RenderConfiguration,
+    highlight_objects: bool,
+    /// Descriptions of the objects at the cursor, updated every frame.
+    objects_at_cursor: Vec<String>,
     view_state: ViewState,
     ui_state: UiState,
     needs_view_fitting: bool,
@@ -118,19 +111,6 @@ impl GerberViewerInstance {
         let settings = demo.initial_settings.clone();
 
         let gerber_layer = Self::build_layer(&demo.source);
-
-        //
-        // setup a renderer
-        //
-        let renderer_config = RenderConfiguration {
-            use_unique_shape_colors: settings.use_unique_shape_colors,
-            use_shape_numbering: settings.use_shape_numbering,
-            use_shape_bboxes: settings.use_shape_bboxes,
-            use_vertex_numbering: settings.use_vertex_numbering,
-
-            // use the default for any remaining options, doing this makes adding options easier in the future.
-            ..RenderConfiguration::default()
-        };
 
         let origin = settings.center_offset - settings.design_offset;
 
@@ -146,7 +126,9 @@ impl GerberViewerInstance {
         Self {
             settings,
             gerber_layer,
-            renderer_configuration: renderer_config,
+            renderer_configuration: RenderConfiguration::default(),
+            highlight_objects: true,
+            objects_at_cursor: Vec::new(),
             view_state: Default::default(),
             ui_state: Default::default(),
             needs_view_fitting: true,
@@ -202,19 +184,18 @@ impl GerberViewerInstance {
             ui.label(format!("Coordinates: {}", message));
 
             ui.horizontal_wrapped(|ui| {
-                let RenderConfiguration {
-                    use_unique_shape_colors,
-                    use_shape_numbering,
-                    use_vertex_numbering,
-                    use_shape_bboxes,
-                } = &mut self.renderer_configuration;
-
-                ui.checkbox(use_unique_shape_colors, "Unique shape colors")
-                    .on_hover_text("Shows the individual shapes instead of the final image");
-                ui.checkbox(use_shape_numbering, "Shape numbers");
-                ui.checkbox(use_vertex_numbering, "Vertex numbers");
-                ui.checkbox(use_shape_bboxes, "Bounding boxes");
+                ui.checkbox(
+                    &mut self
+                        .renderer_configuration
+                        .show_contours,
+                    "Show contours",
+                )
+                .on_hover_text("Draws the contours of the image instead of filling it");
+                ui.checkbox(&mut self.highlight_objects, "Highlight objects")
+                    .on_hover_text("Highlights the topmost object at the cursor");
             });
+
+            ui.add(egui::Label::new(format!("Objects: {}", self.objects_at_cursor.join(", "))).truncate());
         });
 
         egui::CentralPanel::default()
@@ -305,15 +286,44 @@ impl GerberViewerInstance {
                 draw_crosshair(&painter, self.ui_state.origin_screen_pos, Color32::BLUE);
                 draw_crosshair(&painter, self.ui_state.center_screen_pos, Color32::LIGHT_GRAY);
 
-                GerberRenderer::new(
+                let renderer = GerberRenderer::new(
                     &self.renderer_configuration,
                     self.view_state,
                     &self.transform,
                     &self.gerber_layer,
-                )
-                .paint_layer(&painter, Color32::WHITE);
+                );
+                renderer.paint_layer(&painter, Color32::LIGHT_GREEN);
 
                 // if you want to display multiple layers, call `paint_layer` for each layer.
+
+                //
+                // Find the objects at the cursor, and highlight the last one that was drawn
+                //
+
+                let objects: Vec<&GerberObject> = response
+                    .hover_pos()
+                    .filter(|_| self.highlight_objects)
+                    .and_then(|position| renderer.screen_to_gerber_coordinates(position))
+                    .map(|position| {
+                        self.gerber_layer
+                            .objects_at(position, ObjectKinds::ALL, PolarityFilter::All)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                if let Some(object) = objects.first() {
+                    renderer.paint_object(&painter, object, &HighlightStyle::default());
+                }
+
+                self.objects_at_cursor = objects
+                    .iter()
+                    .map(|object| {
+                        let aperture = object
+                            .aperture_code()
+                            .map_or(String::new(), |code| format!(" D{code}"));
+                        format!("{:?}{} ({:?})", object.kind(), aperture, object.polarity())
+                    })
+                    .collect();
 
                 draw_outline(&painter, bbox_vertices_screen, Color32::RED);
                 draw_outline(&painter, outline_vertices_screen, Color32::GREEN);

@@ -37,7 +37,7 @@ Blue cross-hair = Gerber 0,0 origin.
 White cross-hair = Viewport center.
 Orange line and point = Design offset.
 Purple point = Design origin.
-Single gerber layer rendered with individual shape coloring debug mode enabled.
+Single gerber layer rendered with individual shape coloring, which has since been replaced by highlighting objects.
 
 Video (from a slightly older version):
 
@@ -57,6 +57,23 @@ The objects in a gerber file are combined to create the final image, as they wou
 depend on egui, so it can be used to draw or export the layer using other methods.
 
 The image supports dark/clear polarity (LP), exposure in macros, and holes in all standard apertures.
+
+## Finding objects
+
+Use `GerberLayer::objects_at()` to find out which gerber commands drew or cleared a position on the film, e.g. to debug a
+gerber file. The last object that was drawn is returned first, and the search can be filtered:
+
+```rust
+let position = renderer.screen_to_gerber_coordinates(cursor_position)?;
+
+// everything
+layer.objects_at(position, ObjectKinds::ALL, PolarityFilter::All);
+// flashes and regions which cleared the position
+layer.objects_at(position, ObjectKinds::FLASHES | ObjectKinds::REGIONS, PolarityFilter::Clear);
+```
+
+Each `GerberObject` provides its command, aperture, position, etc. Use `GerberRenderer::paint_object()` to highlight one, or
+`GerberObject::image()` to get the area it affects.
 
 ## Status
 
@@ -100,7 +117,8 @@ The list of supported features will be improved as developer time permits, if yo
 | ✅         | Rotation of layer with user-defined origin |
 | ✅         | Mirroring of layer                         |
 | ✅         | X/Y Offset of layer                        |
-| ✅         | Debug modes                                |
+| ✅         | Contours of the final image                |
+| ✅         | Finding and highlighting objects           |
 
 ### Currently unupported gerber features
 
@@ -122,8 +140,6 @@ The list of supported features will be improved as developer time permits, if yo
 
 ### Other rendering limitations
 
-* When unique shape colors are enabled, which is a debug mode, the individual shapes are drawn instead of the final image.
-  Areas that are cleared are drawn in black, and arcs are limited to 32 points.
 * The final image is triangulated the first time it's rendered, which can take a while for large files. Use
   `GerberLayer::prepare_for_rendering` to avoid blocking the UI, e.g. by creating the layer in another thread.
 

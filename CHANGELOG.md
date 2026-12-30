@@ -18,9 +18,17 @@ Possible log types:
 - [added] Added `GerberLayer::prepare_for_rendering`, so that the UI isn't blocked when a layer is first rendered.
 - [added] Added `GerberLayer::with_image_options`, to specify the tolerance used when curves are converted to lines.
 - [added] Support for object mirroring, rotation and scaling (LM, LR, LS).
-- [changed] `GerberRenderer` now draws the final image, so clear objects and macro exposure are rendered correctly. The
-  individual shapes are only drawn when `RenderConfiguration::use_unique_shape_colors` is enabled.
+- [added] Find the gerber commands that drew or cleared a position, using `GerberLayer::objects_at`. Can be filtered by the
+  kind of object and by polarity. See `GerberObject` for the available information.
+- [added] Added `GerberRenderer::paint_object`, to highlight an object.
+- [added] Added `GerberRenderer::screen_to_gerber_coordinates`.
+- [added] Added `RenderConfiguration::show_contours`, to draw the contours of the final image instead of filling it.
+- [changed] `GerberRenderer` now draws the final image, so clear objects and macro exposure are rendered correctly.
 - [changed] `GerberLayer::bounding_box` excludes areas that have been cleared.
+- [removed] The debug options in `RenderConfiguration`: `use_unique_shape_colors`, `use_shape_numbering`,
+  `use_vertex_numbering` and `use_shape_bboxes`. Find and highlight objects instead.
+- [removed] The `profile-renderables` cargo feature, since individual primitives are no longer rendered.
+- [removed] `GerberPolygon` and `PolygonGeometry`, which were only used internally.
 - [fixed] Center-line macro primitives are now rotated around the macro origin, as per the spec, instead of their center.
 - [fixed] Arcs in regions are no longer replaced with a straight line.
 - [fixed] Step-repeat blocks and block apertures now use the graphics state from when they were defined.

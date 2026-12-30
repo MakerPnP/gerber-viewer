@@ -13,12 +13,12 @@ use nalgebra::{Point2, Vector2};
 
 use crate::ToVector;
 use crate::layer::{
-    ArcGerberPrimitive, CircleGerberPrimitive, GerberPolygon, GerberPrimitive, RectangleGerberPrimitive,
+    CircleGerberPrimitive, GerberPrimitive, PolygonGerberPrimitive, RectangleGerberPrimitive, RingGerberPrimitive,
 };
 use crate::macros::build_macro_primitives;
 use crate::objects::{
-    ArcGeometry, ArcStroke, Contour, ContourSegment, DrawStroke, FlashAperture, GraphicalObject, ObjectShape,
-    ObjectTransform, TransformationParameters,
+    ApertureTransformation, ArcGeometry, ArcStroke, Contour, ContourSegment, DrawStroke, FlashAperture,
+    GraphicalObject, ObjectShape, ObjectSource, ObjectTransform,
 };
 use crate::types::Exposure;
 
@@ -51,6 +51,7 @@ enum LocalAperture {
     ///   Spec 2.3 "The solid circle standard aperture is the only aperture allowed for creating draw or arc objects.
     ///   Other standard apertures or macro apertures that fortuitously have a circular shape are not allowed."
     Flash {
+        code: i32,
         aperture: Arc<FlashAperture>,
         stroke_width: Option<f64>,
     },
@@ -80,6 +81,7 @@ fn collect_flash_apertures(commands: &[Command]) -> HashMap<i32, LocalAperture> 
         };
 
         let mut hole_diameter = None;
+        let mut macro_content_indexes = Vec::new();
         let mut stroke_width = None;
 
         let primitives = match aperture {
@@ -96,7 +98,11 @@ fn collect_flash_apertures(commands: &[Command]) -> HashMap<i32, LocalAperture> 
                     code, macro_name, args
                 );
 
-                build_macro_primitives(macro_def, args)
+                let (indexes, primitives) = build_macro_primitives(macro_def, args)
+                    .into_iter()
+                    .unzip();
+                macro_content_indexes = indexes;
+                primitives
             }
             Aperture::Circle(circle) => {
                 stroke_width = Some(circle.diameter);
@@ -121,8 +127,10 @@ fn collect_flash_apertures(commands: &[Command]) -> HashMap<i32, LocalAperture> 
         };
 
         apertures.insert(*code, LocalAperture::Flash {
+            code: *code,
             aperture: Arc::new(FlashAperture {
                 primitives,
+                macro_content_indexes,
                 hole_diameter,
             }),
             stroke_width,
@@ -150,14 +158,12 @@ fn build_circle_primitive(diameter: f64, hole_diameter: Option<f64>) -> GerberPr
     let outer_radius = diameter / 2.0;
     let inner_radius = hole_diameter / 2.0;
 
-    GerberPrimitive::Arc(ArcGerberPrimitive {
+    GerberPrimitive::Ring(RingGerberPrimitive {
         center,
         // Mid radius should be the center of where we want our stroke
         radius: (outer_radius + inner_radius) / 2.0,
-        // For StrokeKind::Middle, width should be exactly (outer_radius - inner_radius)
+        // The width should be exactly (outer_radius - inner_radius)
         width: outer_radius - inner_radius,
-        start_angle: 0.0,
-        sweep_angle: 2.0 * PI,
         exposure: Exposure::Add,
     })
 }
@@ -215,7 +221,7 @@ fn build_polygon_primitive(diameter: f64, vertices_count: usize, rotation: f64) 
         })
         .collect();
 
-    GerberPrimitive::new_polygon(GerberPolygon {
+    GerberPrimitive::Polygon(PolygonGerberPrimitive {
         center: Point2::new(0.0, 0.0),
         vertices,
         exposure: Exposure::Add,
@@ -229,6 +235,8 @@ fn build_polygon_primitive(diameter: f64, vertices_count: usize, rotation: f64) 
 /// copy are always identical, even if the graphics state is modified during the SR statement."
 struct OpenBlock {
     kind: BlockKind,
+    /// Index of the command which opened the block
+    command_index: usize,
     objects: Vec<GraphicalObject>,
     initial_position: Point2<f64>,
 }
@@ -258,7 +266,8 @@ struct Interpreter {
     current_aperture: Option<LocalAperture>,
     interpolation_mode: InterpolationMode,
     quadrant_mode: QuadrantMode,
-    transformation: TransformationParameters,
+    polarity: Polarity,
+    transformation: ApertureTransformation,
 
     current_region: Option<RegionBuilder>,
 
@@ -275,13 +284,13 @@ impl Interpreter {
             current_aperture: None,
             interpolation_mode: InterpolationMode::Linear,
             quadrant_mode: QuadrantMode::Single,
-            transformation: TransformationParameters::default(),
+            polarity: Polarity::Dark,
+            transformation: ApertureTransformation::default(),
             current_region: None,
             aperture_selection_errors: HashSet::new(),
         }
     }
 
-    /// * `index` is only used for messages.
     fn process(&mut self, index: usize, command: &Command) {
         trace!(
             "index: {}, current_position: {}, open_blocks: {}",
@@ -294,7 +303,7 @@ impl Interpreter {
             Command::ExtendedCode(code) => match code {
                 ExtendedCode::ApertureBlock(ApertureBlock::Open {
                     code,
-                }) => self.open_block(BlockKind::Aperture {
+                }) => self.open_block(index, BlockKind::Aperture {
                     code: *code,
                     initial_aperture: self.current_aperture.clone(),
                     initial_interpolation_mode: self.interpolation_mode,
@@ -312,7 +321,7 @@ impl Interpreter {
                         warn!("Step repeat open without matching close. index: {}", index);
                         self.close_step_and_repeat(index);
                     }
-                    self.open_block(BlockKind::StepAndRepeat {
+                    self.open_block(index, BlockKind::StepAndRepeat {
                         repeat_x: *repeat_x,
                         repeat_y: *repeat_y,
                         distance_x: *distance_x,
@@ -320,7 +329,7 @@ impl Interpreter {
                     })
                 }
                 ExtendedCode::StepAndRepeat(StepAndRepeat::Close) => self.close_step_and_repeat(index),
-                ExtendedCode::LoadPolarity(polarity) => self.transformation.polarity = *polarity,
+                ExtendedCode::LoadPolarity(polarity) => self.polarity = *polarity,
                 ExtendedCode::LoadMirroring(mirroring) => self.transformation.mirroring = *mirroring,
                 ExtendedCode::LoadRotation(rotation) => self.transformation.rotation = rotation.rotation,
                 ExtendedCode::LoadScaling(scaling) => self.transformation.scale = scaling.scale,
@@ -330,7 +339,7 @@ impl Interpreter {
                 GCode::InterpolationMode(mode) => self.interpolation_mode = *mode,
                 GCode::QuadrantMode(mode) => self.quadrant_mode = *mode,
                 // G36 - Begin Region
-                GCode::RegionMode(true) => self.current_region = Some(RegionBuilder::default()),
+                GCode::RegionMode(true) => self.current_region = Some(RegionBuilder::new(index)),
                 // G37 - End Region
                 GCode::RegionMode(false) => {
                     if let Some(region) = self.current_region.take() {
@@ -353,8 +362,8 @@ impl Interpreter {
                         region.finish_contour(index);
                     }
                 }
-                DCode::Operation(Operation::Interpolate(coords, offset)) => self.interpolate(coords, offset),
-                DCode::Operation(Operation::Flash(coords, ..)) => self.flash(coords),
+                DCode::Operation(Operation::Interpolate(coords, offset)) => self.interpolate(coords, offset, index),
+                DCode::Operation(Operation::Flash(coords, ..)) => self.flash(coords, index),
             },
             _ => {}
         }
@@ -418,7 +427,7 @@ impl Interpreter {
     // Operations
     //
 
-    fn interpolate(&mut self, coords: &Option<Coordinates>, offset: &Option<CoordinateOffset>) {
+    fn interpolate(&mut self, coords: &Option<Coordinates>, offset: &Option<CoordinateOffset>, index: usize) {
         let start = self.current_position;
         let end = self.resolve_position(coords);
         self.current_position = end;
@@ -442,11 +451,12 @@ impl Interpreter {
             return;
         }
 
-        let width = match &self.current_aperture {
+        let (code, width) = match &self.current_aperture {
             Some(LocalAperture::Flash {
+                code,
                 stroke_width: Some(stroke_width),
                 ..
-            }) => stroke_width * self.transformation.scale,
+            }) => (*code, stroke_width * self.transformation.scale),
             Some(aperture) => {
                 warn!("Unsupported aperture for plotting. aperture: {:?}", aperture);
                 return;
@@ -473,35 +483,42 @@ impl Interpreter {
             }
         };
 
-        self.add_untransformed_object(shape);
+        self.add_untransformed_object(shape, Some(code), index);
     }
 
-    fn flash(&mut self, coords: &Option<Coordinates>) {
+    fn flash(&mut self, coords: &Option<Coordinates>, index: usize) {
         if self.current_region.is_some() {
             warn!("Flash operation found within region - ignoring");
             return;
         }
         self.current_position = self.resolve_position(coords);
 
-        let transform = self
-            .transformation
-            .to_flash_transform(self.current_position);
-        let polarity = self.transformation.polarity;
+        let position = self.current_position;
+        let transformation = self.transformation;
+        let polarity = self.polarity;
 
         match self.current_aperture.clone() {
             Some(LocalAperture::Flash {
-                aperture, ..
+                code,
+                aperture,
+                ..
             }) => self
                 .current_objects()
                 .push(GraphicalObject {
                     polarity,
-                    transform,
+                    transform: transformation.to_flash_transform(position),
                     shape: ObjectShape::Flash(aperture),
+                    source: ObjectSource {
+                        command_index: index,
+                        aperture_code: Some(code),
+                        transformation,
+                        placed_by: Vec::new(),
+                    },
                 }),
             Some(LocalAperture::Block(objects)) => self.current_objects().extend(
                 objects
                     .iter()
-                    .map(|object| object.replicate(&transform, polarity)),
+                    .map(|object| object.replicate(position, &transformation, polarity, index)),
             ),
             None => {
                 error!("No aperture selected for flashing");
@@ -513,19 +530,25 @@ impl Interpreter {
         region.finish_contour(index);
 
         if !region.contours.is_empty() {
-            self.add_untransformed_object(ObjectShape::Region(Arc::new(region.contours)));
+            self.add_untransformed_object(ObjectShape::Region(Arc::new(region.contours)), None, region.start_index);
         }
     }
 
     /// Spec 4.9.1 "As the current aperture does not affect regions, the mirror/rotate/scale parameters do not affect the
     /// region either." The same applies to the path of draws and arcs, only their width is affected.
-    fn add_untransformed_object(&mut self, shape: ObjectShape) {
-        let polarity = self.transformation.polarity;
+    fn add_untransformed_object(&mut self, shape: ObjectShape, aperture_code: Option<i32>, index: usize) {
+        let polarity = self.polarity;
         self.current_objects()
             .push(GraphicalObject {
                 polarity,
                 transform: ObjectTransform::identity(),
                 shape,
+                source: ObjectSource {
+                    command_index: index,
+                    aperture_code,
+                    transformation: ApertureTransformation::default(),
+                    placed_by: Vec::new(),
+                },
             });
     }
 
@@ -533,9 +556,10 @@ impl Interpreter {
     // Blocks
     //
 
-    fn open_block(&mut self, kind: BlockKind) {
+    fn open_block(&mut self, index: usize, kind: BlockKind) {
         self.open_blocks.push(OpenBlock {
             kind,
+            command_index: index,
             objects: Vec::new(),
             initial_position: self.current_position,
         });
@@ -570,6 +594,7 @@ impl Interpreter {
                 },
             objects,
             initial_position,
+            ..
         }) = self.open_blocks.pop()
         else {
             error!("Aperture block close without matching open. index: {}", index);
@@ -606,6 +631,7 @@ impl Interpreter {
                 },
             objects,
             initial_position,
+            command_index,
         }) = self.open_blocks.pop()
         else {
             unreachable!()
@@ -619,13 +645,13 @@ impl Interpreter {
         // complete block first in Y and then in X."
         for x in 0..repeat_x {
             for y in 0..repeat_y {
-                let step = Vector2::new(distance_x * x as f64, distance_y * y as f64);
-                let transform = ObjectTransform::from_translation(step);
+                let step = Point2::new(distance_x * x as f64, distance_y * y as f64);
+                let transformation = ApertureTransformation::default();
 
                 self.current_objects().extend(
                     objects
                         .iter()
-                        .map(|object| object.replicate(&transform, Polarity::Dark)),
+                        .map(|object| object.replicate(step, &transformation, Polarity::Dark, command_index)),
                 );
             }
         }
@@ -633,13 +659,22 @@ impl Interpreter {
 }
 
 /// Collects the contours between G36 and G37
-#[derive(Default)]
 struct RegionBuilder {
+    /// Index of the command which started the region
+    start_index: usize,
     contours: Vec<Contour>,
     current: Option<Contour>,
 }
 
 impl RegionBuilder {
+    fn new(start_index: usize) -> Self {
+        Self {
+            start_index,
+            contours: Vec::new(),
+            current: None,
+        }
+    }
+
     fn push(&mut self, start: Point2<f64>, segment: ContourSegment) {
         self.current
             .get_or_insert_with(|| Contour {

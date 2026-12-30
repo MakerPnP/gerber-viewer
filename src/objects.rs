@@ -9,7 +9,8 @@ use std::sync::Arc;
 use gerber_types::{InterpolationMode, Mirroring, Polarity, QuadrantMode};
 use nalgebra::{Matrix2, Point2, Vector2};
 
-use crate::layer::GerberPrimitive;
+use crate::geometry::{BoundingBox, flatten_arc_interior, flatten_contour};
+use crate::layer::{GerberPrimitive, WithBoundingBox};
 
 /// A combination of mirroring, rotation, uniform scaling and translation (applied in that order)
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -89,23 +90,21 @@ impl ObjectTransform {
     }
 }
 
-/// The graphics state parameters which are set by the LP, LM, LR and LS commands.
+/// How an aperture is transformed when it's flashed, as set by the LM, LR and LS commands.
 ///
 /// Spec 4.9.1 "The apertures are mirrored/rotated/scaled around the flash point according to the transformation
 /// parameters and then used as such in flashes, draws and arcs. Mirroring is performed before rotation."
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct TransformationParameters {
-    pub polarity: Polarity,
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ApertureTransformation {
     pub mirroring: Mirroring,
     /// in degrees, counter-clockwise
     pub rotation: f64,
     pub scale: f64,
 }
 
-impl Default for TransformationParameters {
+impl Default for ApertureTransformation {
     fn default() -> Self {
         Self {
-            polarity: Polarity::Dark,
             mirroring: Mirroring::None,
             rotation: 0.0,
             scale: 1.0,
@@ -113,8 +112,8 @@ impl Default for TransformationParameters {
     }
 }
 
-impl TransformationParameters {
-    pub fn to_flash_transform(&self, position: Point2<f64>) -> ObjectTransform {
+impl ApertureTransformation {
+    pub(crate) fn to_flash_transform(self, position: Point2<f64>) -> ObjectTransform {
         let (mirror_x, mirror_y) = match self.mirroring {
             Mirroring::None => (1.0, 1.0),
             Mirroring::X => (-1.0, 1.0),
@@ -142,6 +141,35 @@ impl TransformationParameters {
             translation: position.coords,
         }
     }
+
+    /// Returns the equivalent of applying `self` first, and then `outer`.
+    pub(crate) fn then(&self, outer: &Self) -> Self {
+        let axes = |mirroring| match mirroring {
+            Mirroring::None => (false, false),
+            Mirroring::X => (true, false),
+            Mirroring::Y => (false, true),
+            Mirroring::XY => (true, true),
+        };
+        let (inner_x, inner_y) = axes(self.mirroring);
+        let (outer_x, outer_y) = axes(outer.mirroring);
+
+        // Mirroring a single axis reverses the direction of the rotation that preceded it.
+        let rotation = match outer_x != outer_y {
+            true => outer.rotation - self.rotation,
+            false => outer.rotation + self.rotation,
+        };
+
+        Self {
+            mirroring: match (inner_x != outer_x, inner_y != outer_y) {
+                (false, false) => Mirroring::None,
+                (true, false) => Mirroring::X,
+                (false, true) => Mirroring::Y,
+                (true, true) => Mirroring::XY,
+            },
+            rotation: rotation.rem_euclid(360.0),
+            scale: self.scale * outer.scale,
+        }
+    }
 }
 
 pub(crate) fn toggle_polarity(polarity: Polarity) -> Polarity {
@@ -159,6 +187,20 @@ pub(crate) struct GraphicalObject {
     pub polarity: Polarity,
     pub transform: ObjectTransform,
     pub shape: ObjectShape,
+    pub source: ObjectSource,
+}
+
+/// Where an object came from, this isn't required to create the image.
+#[derive(Debug, Clone)]
+pub(crate) struct ObjectSource {
+    /// Index of the command which created the object, for regions this is the start of the region.
+    pub command_index: usize,
+    /// Regions don't use an aperture
+    pub aperture_code: Option<i32>,
+    /// Already included in the object's transform.
+    pub transformation: ApertureTransformation,
+    /// Indexes of the commands which created a copy of the object: block flashes, and step and repeats. Innermost first.
+    pub placed_by: Vec<usize>,
 }
 
 impl GraphicalObject {
@@ -166,15 +208,89 @@ impl GraphicalObject {
     ///
     /// Spec 4.11 "If the polarity is dark (LPD) when the block is flashed then the block aperture is inserted as is. If
     /// the polarity is clear (LPC) then the polarity of all objects in the block is toggled"
-    pub fn replicate(&self, transform: &ObjectTransform, block_polarity: Polarity) -> Self {
+    ///
+    /// * `position` and `transformation` of the block.
+    /// * `command_index` is the command that placed the block.
+    pub fn replicate(
+        &self,
+        position: Point2<f64>,
+        transformation: &ApertureTransformation,
+        block_polarity: Polarity,
+        command_index: usize,
+    ) -> Self {
+        let mut source = self.source.clone();
+        source.transformation = source
+            .transformation
+            .then(transformation);
+        source.placed_by.push(command_index);
+
         Self {
             polarity: match block_polarity {
                 Polarity::Dark => self.polarity,
                 Polarity::Clear => toggle_polarity(self.polarity),
             },
-            transform: self.transform.then(transform),
+            transform: self
+                .transform
+                .then(&transformation.to_flash_transform(position)),
             shape: self.shape.clone(),
+            source,
         }
+    }
+
+    /// Includes everything that's drawn, even if it has no area.
+    ///
+    /// * `curve_tolerance` in gerber units.
+    pub fn bounding_box(&self, curve_tolerance: f64) -> BoundingBox {
+        let transform = &self.transform;
+        let mut bounding_box = BoundingBox::default();
+
+        let mut expand = |points: &[Point2<f64>], margin: f64| {
+            if points.is_empty() {
+                return;
+            }
+            let mut bounds = BoundingBox::from_points(points);
+            bounds.min -= Vector2::new(margin, margin);
+            bounds.max += Vector2::new(margin, margin);
+            bounding_box.expand(&bounds);
+        };
+
+        match &self.shape {
+            ObjectShape::Flash(aperture) => aperture
+                .primitives
+                .iter()
+                .for_each(|primitive| {
+                    expand(
+                        &primitive
+                            .transformed(transform)
+                            .bounding_box()
+                            .vertices(),
+                        0.0,
+                    )
+                }),
+            ObjectShape::Draw(draw) => {
+                let draw = draw.transformed(transform);
+                expand(&[draw.start, draw.end], draw.width / 2.0);
+            }
+            ObjectShape::Arc(stroke) => {
+                let stroke = stroke.transformed(transform);
+                let arc = &stroke.arc;
+                let end = |angle: f64| Vector2::new(angle.cos(), angle.sin()) * arc.radius;
+                let sweep_angle = match arc.is_full_circle() {
+                    true => 2.0 * PI,
+                    false => arc.sweep_angle,
+                };
+                let points: Vec<_> = flatten_arc_interior(arc.radius, arc.start_angle, sweep_angle, curve_tolerance)
+                    .into_iter()
+                    .chain([end(arc.start_angle), end(arc.end_angle())])
+                    .map(|offset| arc.center + offset)
+                    .collect();
+                expand(&points, stroke.width / 2.0);
+            }
+            ObjectShape::Region(contours) => contours
+                .iter()
+                .for_each(|contour| expand(&flatten_contour(&contour.transformed(transform), curve_tolerance), 0.0)),
+        }
+        bounding_box
     }
 }
 
@@ -194,6 +310,8 @@ pub(crate) struct FlashAperture {
     ///
     /// Primitives which have their exposure 'off' only erase the preceding primitives of the *same* aperture.
     pub primitives: Vec<GerberPrimitive>,
+    /// The index in [`ApertureMacro::content`](gerber_types::ApertureMacro) of each primitive, empty for standard apertures.
+    pub macro_content_indexes: Vec<usize>,
     /// A hole in the center, which is NOT included in the primitives.
     pub hole_diameter: Option<f64>,
 }
@@ -361,5 +479,42 @@ impl ContourSegment {
                 end, ..
             } => *end,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    /// Combining the parameters must have the same result as combining the transforms.
+    #[rstest]
+    fn test_combined_aperture_transformations(
+        #[values(Mirroring::None, Mirroring::X, Mirroring::Y, Mirroring::XY)] inner_mirroring: Mirroring,
+        #[values(Mirroring::None, Mirroring::X, Mirroring::Y, Mirroring::XY)] outer_mirroring: Mirroring,
+        #[values(0.0, 90.0, 30.0)] inner_rotation: f64,
+        #[values(0.0, 270.0, -45.0)] outer_rotation: f64,
+    ) {
+        let inner = ApertureTransformation {
+            mirroring: inner_mirroring,
+            rotation: inner_rotation,
+            scale: 2.0,
+        };
+        let outer = ApertureTransformation {
+            mirroring: outer_mirroring,
+            rotation: outer_rotation,
+            scale: 0.75,
+        };
+        let origin = Point2::origin();
+
+        let combined = inner
+            .then(&outer)
+            .to_flash_transform(origin);
+
+        let expected = inner
+            .to_flash_transform(origin)
+            .then(&outer.to_flash_transform(origin));
+        assert!((combined.linear - expected.linear).amax() < 1e-12);
     }
 }
